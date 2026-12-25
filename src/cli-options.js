@@ -9,6 +9,18 @@ export function parseCliArgs(args, env = process.env) {
     const arg = args[index];
     if (arg === "--no-open") {
       options.openBrowser = false;
+    } else if (arg === "--dots-drawing") {
+      options.dotsDrawing = true;
+    } else if (arg === "--dots-portable-indic" || arg === "--dots-portable-indic-v2") {
+      options.dotsDrawing = true;
+      const profile = arg === "--dots-portable-indic" ? true : "v2";
+      if (options.portableIndic !== undefined && options.portableIndic !== profile) throw new Error("Choose exactly one portable Indic profile.");
+      options.portableIndic = profile;
+    } else if (arg === "--dots-local-control") {
+      options.dotsDrawing = true;
+      options.dotsLocalControl = true;
+    } else if (arg === "--text-input") {
+      options.textInput = true;
     } else if (arg === "--help" || arg === "-h") {
       options.help = true;
     } else {
@@ -16,6 +28,7 @@ export function parseCliArgs(args, env = process.env) {
     }
   }
 
+  if (options.textInput && options.dotsDrawing) throw new Error("Text input and Dots drawing modes are mutually exclusive.");
   return options;
 }
 

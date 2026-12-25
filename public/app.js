@@ -2,12 +2,32 @@ import {
   Excalidraw,
   convertToExcalidrawElements,
   exportToBlob,
+  exportToSvg,
+  getCommonBounds,
+  zoomToFitBounds,
+  CaptureUpdateAction,
+  serializeAsJSON,
+  restoreElements,
+  FONT_FAMILY,
 } from "@excalidraw/excalidraw";
 import React from "react";
 import { createRoot } from "react-dom/client";
 
 import { STARTER_ELEMENTS } from "./starter-elements.js";
+import { inspectNativeDrawing } from "./native-drawing-receipt.js";
+import {captureCurveLabelGeometry} from "./native-arrow-label.js";
+import { projectNativeDrawing } from "./native-drawing-projection.js";
+import {ensureNativeDrawingFonts,standaloneNativeMetricsMatch} from "./native-drawing-font-readiness.js";
+import {observeFixedTextLayout,qualifiedWrapFonts} from "./native-fixed-text-layout.js";
+import {containsIndicText} from "./indic-text-layout.js";
+import { normalizeSelectedRaster } from "./local-image-picker.js";
+import { prepareNativeView,viewSnapshot } from "./native-drawing-view.js";
+import { createRenderedExport,renderedExportAppearance } from "./native-rendered-export.js";
+import {DEFAULT_RENDERED_OPTIONS,normalizeRenderedExportOptions,selectRenderedContent,MAX_RENDERED_SIDE} from "./rendered-export-scope.js";
 
+import {loadPortableIndic,documentNeedsProfile,checkDocumentProfile,PORTABLE_INDIC_PROFILE,PORTABLE_INDIC_TAMIL_PROFILE} from "./noto-indic-profile.js";
+const textProfile=document.querySelector('meta[name="autopreso-text-profile"]')?.content??null;
+let portableProfileFonts=[];
 const SAMPLE_RATE = 24000;
 const REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh"];
 const OPENAI_AGENT_MODELS = ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"];
@@ -66,6 +86,25 @@ function loadStoredPanelHidden() {
   }
 }
 
+// No image content is persisted. This tiny outcome reference survives reloading
+// the same tab, so a lost response cannot silently become a new insert.
+const imageOutcomeStorageKey="autopreso.pending-image-outcome";
+function loadImageOutcome(){
+  try {
+    const p=JSON.parse(sessionStorage.getItem(imageOutcomeStorageKey));
+    if(p&&typeof p.requestId==="string"&&typeof p.generation==="string"&&Number.isInteger(p.sessionId)&&Number.isInteger(p.revision))return p;
+  }catch{}
+  return null;
+}
+
+const documentOutcomeStorageKey="autopreso.pending-document-outcome";
+const DOCUMENT_LIMIT=768*1024;
+function loadDocumentOutcome(){
+  try{const p=JSON.parse(sessionStorage.getItem(documentOutcomeStorageKey));
+    if(p&&typeof p.requestId==="string"&&typeof p.generation==="string"&&Number.isInteger(p.sessionId)&&Number.isInteger(p.revision))return p;
+  }catch{}
+  return null;
+}
 function App() {
   const [api, setApi] = React.useState(null);
   const [mode, setMode] = React.useState("staging");
@@ -76,6 +115,116 @@ function App() {
   const [transcriptionEngine, setTranscriptionEngine] =
     React.useState("loading");
   const [settings, setSettings] = React.useState(null);
+  const [inputMode, setInputMode] = React.useState("loading");
+  const [textSessionId, setTextSessionId] = React.useState(null);
+  const [textDraft, setTextDraft] = React.useState("");
+  const [textSubmitting, setTextSubmitting] = React.useState(false);
+  const [textNotice, setTextNotice] = React.useState("");
+  const textRequestRef = React.useRef(null);
+  const textSubmittingRef = React.useRef(false);
+  const textSessionRef = React.useRef(null);
+  const manualConnectionRef = React.useRef(null);
+  const generationRef = React.useRef(null);
+  const [manualReady, setManualReady] = React.useState(false);
+  const [drawingRevision, setDrawingRevision] = React.useState(null);
+  const [localControlAllowed,setLocalControlAllowed] = React.useState(false);
+  const localControlAllowedRef = React.useRef(false);
+  const [localControlInfo,setLocalControlInfoState] = React.useState(null);
+  const localControlInfoRef=React.useRef(null);
+  function setLocalControlInfo(value){localControlInfoRef.current=value;setLocalControlInfoState(value);}
+  const [drawingDraft, setDrawingDraft] = React.useState("");
+  const [drawingNotice, setDrawingNotice] = React.useState("");
+  const [drawingSubmitting, setDrawingSubmitting] = React.useState(false);
+  const [renderedExportBusy,setRenderedExportBusy]=React.useState(false);
+  const renderedExportBusyRef=React.useRef(false);
+  const [renderedExportNotice,setRenderedExportNotice]=React.useState("");
+  const [portableFontFiles,setPortableFontFiles]=React.useState([]);
+  const [renderedOptions,setRenderedOptions]=React.useState(DEFAULT_RENDERED_OPTIONS);
+  const [drawingScene, setDrawingScene] = React.useState(null);
+  const drawingSceneRef=React.useRef(null);
+  const projectedCurveLabelsRef=React.useRef(null);
+  const curveLabelsFor=elements=>projectedCurveLabelsRef.current?.elements===elements?projectedCurveLabelsRef.current.geometry:new Map();
+  const drawingAssetsRef=React.useRef({});
+  // One admitted drawing update owns the elements, assets, measurement
+  // expectations and exact browser/session identity. Never pair separate
+  // React updates or delayed native receipts with a newer revision.
+  function setDrawingScenePacket(packet){
+    drawingSceneRef.current=packet;
+    drawingAssetsRef.current=packet?.assets??{};
+    setDrawingScene(packet);
+    if(!packet){setRenderedExportNotice("");setPortableFontFiles([]);setRenderedOptions(DEFAULT_RENDERED_OPTIONS);}
+  }
+  function currentDrawingScene(packet){
+    const proof=manualProof();
+    return !!packet&&packet===drawingSceneRef.current&&!!proof&&inputModeRef.current==="drawing"&&modeRef.current==="live"&&
+      packet.connectionId===proof.connectionId&&packet.generation===proof.generation&&packet.sessionId===proof.sessionId&&packet.revision===drawingRevisionRef.current;
+  }
+  const [selectedImage,setSelectedImage]=React.useState(null);
+  const [insertingImage,setInsertingImage]=React.useState(false);
+  const [imagePending,setImagePending]=React.useState(loadImageOutcome);
+  const imagePendingRef=React.useRef(imagePending);
+  const imageBodyRef=React.useRef(null);
+  const imageBusyRef=React.useRef(false);
+  const [imageNotice,setImageNotice]=React.useState(()=>loadImageOutcome()?"Image completion unconfirmed. Check its outcome and inspect the current scene; nothing will be resent automatically.":"");
+  function retainImageOutcome(p){
+    // Persist the identity before sending, never the selected file or bytes.
+    sessionStorage.setItem(imageOutcomeStorageKey,JSON.stringify(p));
+    imagePendingRef.current=p;setImagePending(p);
+  }
+  function clearImageOutcome(p){
+    if(imagePendingRef.current!==p)return false;
+    sessionStorage.removeItem(imageOutcomeStorageKey);
+    imagePendingRef.current=null;setImagePending(null);imageBodyRef.current=null;setSelectedImage(null);
+    return true;
+  }
+  const [documentFile,setDocumentFile]=React.useState(null);
+  const [documentStage,setDocumentStage]=React.useState(null);
+  const [documentBusy,setDocumentBusy]=React.useState(false);
+  const documentBusyRef=React.useRef(false);
+  const [documentPending,setDocumentPending]=React.useState(loadDocumentOutcome);
+  const documentPendingRef=React.useRef(documentPending);
+  const documentBodyRef=React.useRef(null);
+  const [documentNotice,setDocumentNotice]=React.useState(()=>loadDocumentOutcome()?"Document completion unconfirmed. Check the original request; nothing will be resent automatically.":"");
+  function retainDocumentOutcome(value){
+    sessionStorage.setItem(documentOutcomeStorageKey,JSON.stringify(value));
+    documentPendingRef.current=value;setDocumentPending(value);
+  }
+  function clearDocumentOutcome(value){
+    if(documentPendingRef.current!==value)return false;
+    sessionStorage.removeItem(documentOutcomeStorageKey);documentPendingRef.current=null;documentBodyRef.current=null;
+    setDocumentPending(null);setDocumentStage(null);setDocumentFile(null);return true;
+  }
+  const [drawingHistory,setDrawingHistory]=React.useState({undo:0,redo:0});
+  const [nativeDrawingSummary, setNativeDrawingSummary] = React.useState(null);
+  const [nativeViewSummary,setNativeViewSummary]=React.useState(null);
+  const renderedDrawingRevisionRef=React.useRef(null);
+  const renderedDrawingElementsRef=React.useRef([]);
+  const drawingViewResetRef=React.useRef(true);
+  const drawingViewportEstablishedRef=React.useRef(false);
+  const drawingRequestRef = React.useRef(null);
+  const drawingSubmittingRef = React.useRef(false);
+  const drawingRevisionRef = React.useRef(null);
+  const inputModeRef = React.useRef("loading");
+
+  function observeInputMode(value) {
+    const next = value === "text" || value === "drawing" ? value : "audio";
+    inputModeRef.current = next;
+    setInputMode(next);
+  }
+
+  function manualProof() {
+    if (wsRef.current?.readyState !== WebSocket.OPEN ||
+        !manualConnectionRef.current || !generationRef.current ||
+        !Number.isInteger(textSessionRef.current)) return null;
+    return { connectionId: manualConnectionRef.current, generation: generationRef.current, sessionId: textSessionRef.current };
+  }
+
+  function manualPostOptions() {
+    if (inputModeRef.current === "audio") return { method: "POST" };
+    const proof = manualProof();
+    if (!proof) throw new Error("Local presentation disconnected. Reload before continuing.");
+    return { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(proof) };
+  }
   const [captionText, setCaptionText] = React.useState("");
   const [error, setError] = React.useState("");
   const [micError, setMicError] = React.useState(false);
@@ -184,7 +333,7 @@ function App() {
   function handleExcalidrawChange(elements) {
     // Only push user edits to the server while in live mode. In staging the
     // canvas is a client-side scratchpad; the server doesn't need to know.
-    if (modeRef.current !== "live") return;
+    if (modeRef.current !== "live" || inputModeRef.current === "drawing") return;
     // Once listening starts, the agent owns the canvas. Echoing user-elements
     // back creates an ID-rotation feedback loop: applyScene re-runs
     // convertToExcalidrawElements, which assigns fresh IDs, which propagate
@@ -213,8 +362,13 @@ function App() {
 
     ws.addEventListener("message", (event) => {
       const message = JSON.parse(event.data);
-      if (message.type === "config")
+      if (message.type === "config") {
         setTranscriptionEngine(message.transcriptionEngine);
+        observeInputMode(message.inputMode);
+        localControlAllowedRef.current = message.localControlEnabled === true;
+        setLocalControlAllowed(localControlAllowedRef.current);
+        if (typeof message.connectionId === "string") manualConnectionRef.current = message.connectionId;
+      }
       if (message.type === "settings") setSettings(message.settings);
       if (message.type === "transcript:partial") {
         const text = (message.text ?? "").trim();
@@ -249,18 +403,72 @@ function App() {
         const previousMode = modeRef.current;
         modeRef.current = message.mode;
         setMode(message.mode);
+        if (Number.isInteger(message.sessionId) && typeof message.generation === "string") {
+          if (textSessionRef.current !== message.sessionId || generationRef.current !== message.generation) {
+            textSessionRef.current = message.sessionId;
+            generationRef.current = message.generation;
+            setTextSessionId(message.sessionId);
+            textRequestRef.current = null;
+            drawingRequestRef.current = null;
+            drawingRevisionRef.current = null;
+            renderedDrawingRevisionRef.current=null;renderedDrawingElementsRef.current=[];drawingViewResetRef.current=true;drawingViewportEstablishedRef.current=false;setNativeViewSummary(null);
+            setDrawingRevision(null);
+            setDrawingDraft("");
+            setLocalControlInfo(null);
+            setDrawingNotice("");
+            setDrawingScenePacket(null);setSelectedImage(null);
+            const pendingImage=imagePendingRef.current;
+            if(pendingImage&&(pendingImage.generation!==message.generation||pendingImage.sessionId!==message.sessionId)){
+              clearImageOutcome(pendingImage);
+              setImageNotice("The prior presentation ended; its image outcome could not be confirmed. No previous insertion will be resent.");
+            }else if(!pendingImage)setImageNotice("");
+            setDocumentFile(null);setDocumentStage(null);
+            const pendingDocument=documentPendingRef.current;
+            if(pendingDocument&&(pendingDocument.generation!==message.generation||pendingDocument.sessionId!==message.sessionId)){
+              clearDocumentOutcome(pendingDocument);setDocumentNotice("Prior presentation ended; its document outcome could not be confirmed. Nothing was resent.");
+            }else if(!pendingDocument)setDocumentNotice("");
+            setDrawingHistory({undo:0,redo:0});
+            setNativeDrawingSummary(null);
+            setTextDraft("");
+            setTextNotice("");
+          }
+          setManualReady(Boolean(manualProof()));
+        }
+        if (message.mode === "staging") {
+          setLocalControlInfo(null);
+          if(inputModeRef.current==="drawing"){
+            drawingRevisionRef.current=null;renderedDrawingRevisionRef.current=null;renderedDrawingElementsRef.current=[];
+            setDrawingRevision(null);setDrawingScenePacket(null);setNativeDrawingSummary(null);
+          }
+        }
         if (message.mode === "staging" && previousMode === "live") {
           // Returning from live: restore the staged canvas the user was last working on.
           applyScene(stagingSceneRef.current, { recenter: true });
         }
       }
       if (message.type === "whiteboard:update") {
+        if (inputModeRef.current === "drawing") {
+          const proof=manualProof();
+          if (!proof || modeRef.current!=="live" || message.generation !== proof.generation ||
+              message.sessionId !== proof.sessionId || !Number.isInteger(message.revision) || !Array.isArray(message.elements)) return;
+          if(drawingRevisionRef.current!==null&&message.revision<=drawingRevisionRef.current)return;
+          drawingRevisionRef.current = message.revision;
+          renderedDrawingRevisionRef.current=null;renderedDrawingElementsRef.current=[];setNativeViewSummary(null);
+          setDrawingRevision(message.revision);
+          setDrawingScenePacket({...proof,revision:message.revision,elements:message.elements,assets:message.assets??{},
+            measuredText:message.measuredText===undefined?[]:message.measuredText,sourceCurveLabels:message.sourceCurveLabels??[]});
+          setDrawingHistory(message.history??{undo:0,redo:0});
+          return; // Effect applies the current revision when the native API is ready.
+        }
         // Recenter when the live canvas resets to a fresh starter (Start preso, Reset session).
         const isFreshStarter =
           Array.isArray(message.elements) &&
           message.elements.length <= STARTER_ELEMENTS.length + 1;
         applyScene(message.elements, { recenter: isFreshStarter });
       }
+      if(message.type==="drawing-view:apply"&&inputModeRef.current==="drawing")applyDrawingView(message);
+      if(message.type==="drawing-text:measure"&&inputModeRef.current==="drawing")measureDrawingText(message);
+      if(message.type==="drawing-document:measure-text"&&inputModeRef.current==="drawing")measureCandidateText(message);
       if (message.type === "whiteboard:viewport")
         applyWhiteboardViewportCommand(message);
       if (message.type === "error") {
@@ -271,6 +479,30 @@ function App() {
     });
 
     ws.addEventListener("close", () => {
+      manualConnectionRef.current = null;
+      generationRef.current = null;
+      textSessionRef.current = null;
+      drawingRevisionRef.current = null;
+      renderedDrawingRevisionRef.current=null;renderedDrawingElementsRef.current=[];drawingViewResetRef.current=true;drawingViewportEstablishedRef.current=false;setNativeViewSummary(null);
+      textRequestRef.current = null;
+      drawingRequestRef.current = null;
+      setManualReady(false);
+      setTextSessionId(null);
+      setDrawingRevision(null);
+      setDrawingHistory({undo:0,redo:0});setDrawingScenePacket(null);setNativeDrawingSummary(null);setSelectedImage(null);
+      if(imagePendingRef.current)setImageNotice("Image completion unconfirmed. Reload this tab, check its outcome and inspect the current scene; nothing will be resent automatically.");
+      else setImageNotice("");
+      setDocumentFile(null);setDocumentStage(null);
+      if(documentPendingRef.current)setDocumentNotice("Document completion unconfirmed. Reload this tab and check its original outcome.");
+      else setDocumentNotice("");
+      setTextNotice("");
+      setDrawingNotice("");
+      setLocalControlInfo(null);
+      if (inputModeRef.current === "text" || inputModeRef.current === "drawing") {
+        setTextDraft("");
+        setDrawingDraft("");
+        setError("Local presentation disconnected. Reload to reconnect; stale drafts were cleared and nothing will be resent.");
+      }
       setListening(false);
       setStarting(false);
       setAgentStatus("idle");
@@ -310,10 +542,34 @@ function App() {
   }, [api]);
 
   React.useEffect(() => {
+    if (api && inputMode === "drawing" && mode === "live" && currentDrawingScene(drawingScene)) {
+      const packet=drawingScene;
+      let cancelled=false;
+      const current=()=>!cancelled&&apiRef.current===api&&currentDrawingScene(packet);
+      void (async()=>{
+        try{
+          if(await ensureNativeDrawingFonts(packet.elements,FONT_FAMILY,document.fonts,current)&&current())
+            applyScene(packet.elements,{recenter:packet.revision===1,drawingPacket:packet});
+        }catch{
+          if(!current())return;
+          // Server semantic acceptance and actual native rendering differ.
+          // Keep the previous visible scene; do not acknowledge fallback geometry.
+          renderedDrawingRevisionRef.current=null;
+          renderedDrawingElementsRef.current=[];
+          setNativeDrawingSummary({revision:packet.revision,matches:false,error:"Native drawing font not confirmed ready; previous visible scene retained."});
+          setDrawingNotice("Native drawing font not confirmed ready. Inspect the current drawing revision.");
+        }
+      })();
+      return ()=>{cancelled=true;};
+    }
+  }, [api, inputMode, mode, drawingRevision, drawingScene]);
+
+  React.useEffect(() => {
     fetch("/api/config")
       .then((res) => res.json())
       .then((config) => {
         setTranscriptionEngine(config.transcriptionEngine);
+        observeInputMode(config.inputMode);
         if (config.settings) setSettings(config.settings);
       })
       .catch((err) => setError(err.message));
@@ -349,7 +605,7 @@ function App() {
   }
 
   async function startListening() {
-    if (listening || starting) return;
+    if (inputMode !== "audio" || listening || starting) return;
     if (modeRef.current !== "live") return;
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -425,6 +681,18 @@ function App() {
     setError("");
     setPresoStarting(true);
     try {
+      if (inputModeRef.current === "drawing") {
+        const proof = manualProof();
+        if (!proof) throw new Error("Local presentation disconnected. Reload first.");
+        const res = await fetch("/api/preso/start", {
+          method: "POST", headers: {"content-type": "application/json"},
+          body: JSON.stringify({...proof, stagingElements: []}),
+        });
+        if (!res.ok) throw new Error((await res.json()).error || "Could not start drawing.");
+        return;
+      }
+      const proof = inputModeRef.current === "text" ? manualProof() : null;
+      if (inputModeRef.current === "text" && !proof) throw new Error("Local presentation disconnected. Reload first.");
       await flushAgentInstructionsSave();
       // Snapshot what the user has on the staging canvas right now.
       const stagingNative = excalidrawAPI
@@ -455,6 +723,7 @@ function App() {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          ...(proof ?? {}),
           stagingElements: stagingSkeleton,
           stagingScreenshot,
         }),
@@ -471,11 +740,313 @@ function App() {
     }
   }
 
+  async function submitTextTurn(event) {
+    event.preventDefault();
+    const proof = manualProof();
+    if (inputMode !== "text" || modeRef.current !== "live" || !proof ||
+        textSubmittingRef.current || !Number.isInteger(textSessionId)) return;
+    const text = textDraft.trim();
+    if (!text) return;
+    let pending = textRequestRef.current;
+    if (!pending || pending.text !== text || pending.sessionId !== textSessionId || pending.generation !== proof.generation) {
+      pending = { ...proof, text, requestId: crypto.randomUUID() };
+      textRequestRef.current = pending;
+    }
+    textSubmittingRef.current = true;
+    setTextSubmitting(true);
+    setTextNotice("");
+    setError("");
+    try {
+      const res = await fetch("/api/preso/text", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(pending),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || "Text submission failed.");
+      // A late response from an older presentation must not clear the new draft.
+      if (manualProof()?.generation === pending.generation && textSessionRef.current === pending.sessionId && textRequestRef.current === pending) {
+        setTextDraft("");
+        textRequestRef.current = null;
+        setTextNotice(body.duplicate ? "Turn already accepted." : "Turn accepted for the agent.");
+      }
+    } catch (error) {
+      if (manualProof()?.generation === pending.generation && textSessionRef.current === pending.sessionId) {
+        setError(error.message + " The draft and request ID were retained for a safe retry.");
+      }
+    } finally {
+      textSubmittingRef.current = false;
+      setTextSubmitting(false);
+    }
+  }
+
+  async function toggleLocalControl() {
+    const proof = manualProof();
+    if (!proof || inputModeRef.current !== "drawing" || modeRef.current !== "live") return;
+    if(localControlInfo)localControlInfoRef.current=null; // stop local view admission immediately on revoke
+    try {
+      const response=await fetch("/api/preso/local-control",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...proof,revision:drawingRevisionRef.current,enabled:!localControlInfo})});
+      const result=await response.json();
+      if (!response.ok) throw new Error(result.error || "Local control failed.");
+      if (!manualProof() || manualProof().connectionId !== proof.connectionId || manualProof().sessionId !== proof.sessionId || manualProof().generation !== proof.generation || modeRef.current !== "live") return;
+      setLocalControlInfo(result.enabled ? result : null);
+    } catch(error) { setError(error.message); }
+  }
+
+  function sameImageSession(proof,pending){
+    return proof&&proof.generation===pending.generation&&proof.sessionId===pending.sessionId&&modeRef.current==="live";
+  }
+
+  async function submitPendingImage(pending,body,retrying=false){
+    const current=()=>imagePendingRef.current===pending&&sameImageSession(manualProof(),pending);
+    try{
+      const response=await fetch("/api/preso/image",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+      const result=await response.json();
+      if(!current())return;
+      if(response.ok&&result.ok===true&&result.generation===pending.generation&&result.sessionId===pending.sessionId&&result.revision>pending.revision){
+        if(clearImageOutcome(pending))setImageNotice("Image accepted; inspect the native canvas and exact revision summary.");
+      }else if(!retrying&&[400,409].includes(response.status)&&result.outcome==="rejected"&&typeof result.error==="string"){
+        if(clearImageOutcome(pending))setImageNotice("Image rejected; nothing was inserted. "+result.error+" Select again after inspecting the current scene.");
+      }else{
+        setImageNotice("Image completion unconfirmed. Check its outcome and inspect the current scene; nothing will be resent automatically.");
+      }
+    }catch{
+      if(current())setImageNotice("Image completion unconfirmed. Check its outcome and inspect the current scene; nothing will be resent automatically.");
+    }
+  }
+
+  async function insertSelectedImage(){
+    const file=selectedImage,proof=manualProof(),revision=drawingRevisionRef.current;
+    if(!file||!proof||!Number.isInteger(revision)||imageBusyRef.current||imagePendingRef.current||documentPendingRef.current||documentBusyRef.current||modeRef.current!=="live")return;
+    imageBusyRef.current=true;setInsertingImage(true);setImageNotice("");
+    try{
+      const normalized=await normalizeSelectedRaster(file);
+      const now=manualProof();
+      if(!sameImageSession(now,proof)||now.connectionId!==proof.connectionId||drawingRevisionRef.current!==revision)throw new Error("Presentation changed. Select the image again.");
+      const id="image_"+crypto.randomUUID().replaceAll("-","");
+      const pending={generation:proof.generation,sessionId:proof.sessionId,revision,requestId:id};
+      retainImageOutcome(pending);
+      const body={...proof,revision,requestId:id,id,x:0,y:0,...normalized};
+      imageBodyRef.current=body;
+      await submitPendingImage(pending,body);
+    }catch(error){
+      if(!imagePendingRef.current)setImageNotice("Image not submitted. "+(error.message||"Select the image again."));
+      else setImageNotice("Image completion unconfirmed. Check its outcome before proceeding.");
+    }finally{imageBusyRef.current=false;setInsertingImage(false);}
+  }
+
+  async function checkImageOutcome(){
+    const pending=imagePendingRef.current,proof=manualProof();
+    if(!pending||!sameImageSession(proof,pending)||imageBusyRef.current)return;
+    imageBusyRef.current=true;setInsertingImage(true);
+    try{
+      const response=await fetch("/api/preso/image-status",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...proof,revision:pending.revision,requestId:pending.requestId})});
+      const result=await response.json();
+      if(imagePendingRef.current!==pending||!sameImageSession(manualProof(),pending))return;
+      if(response.ok&&result.requestId===pending.requestId&&result.submittedRevision===pending.revision&&result.generation===pending.generation&&result.sessionId===pending.sessionId){
+        if(result.status==="accepted"&&clearImageOutcome(pending))setImageNotice("Image accepted earlier; inspect the current scene. Nothing was reinserted.");
+        else if(result.status==="not-accepted"&&clearImageOutcome(pending))setImageNotice("Image was not accepted at the submitted revision. Inspect the current scene, then select a new image if wanted.");
+        else setImageNotice("Image completion still unconfirmed. No new image can be inserted until reconciled. Inspect the current scene and check again, or explicitly retry the same submission if available.");
+      }else setImageNotice("Image completion unconfirmed; outcome check unavailable. Nothing was resent.");
+    }catch{
+      if(imagePendingRef.current===pending)setImageNotice("Image completion unconfirmed; outcome check unavailable. Nothing was resent.");
+    }finally{imageBusyRef.current=false;setInsertingImage(false);}
+  }
+
+  async function retryPendingImage(){
+    const pending=imagePendingRef.current,body=imageBodyRef.current,proof=manualProof();
+    if(!pending||!body||!sameImageSession(proof,pending)||imageBusyRef.current)return;
+    imageBusyRef.current=true;setInsertingImage(true);
+    try{await submitPendingImage(pending,{...body,connectionId:proof.connectionId},true);}
+    finally{imageBusyRef.current=false;setInsertingImage(false);}
+  }
+
+  function sameDocumentSession(proof,pending){return proof&&proof.generation===pending.generation&&proof.sessionId===pending.sessionId&&modeRef.current==="live";}
+  async function previewDocument(){
+    const file=documentFile,proof=manualProof(),revision=drawingRevisionRef.current;
+    if(!file||!proof||documentPendingRef.current||imagePendingRef.current||documentBusyRef.current||imageBusyRef.current||!Number.isInteger(revision)||modeRef.current!=="live")return;
+    documentBusyRef.current=true;setDocumentBusy(true);setDocumentStage(null);setDocumentNotice("");
+    try{
+      if(!file.name.toLowerCase().endsWith(".excalidraw")||!file.size||file.size>DOCUMENT_LIMIT)throw new Error("Choose a .excalidraw file up to 768 KiB.");
+      const document=JSON.parse(await file.text());
+      checkDocumentProfile(document,textProfile);
+      if(!sameDocumentSession(manualProof(),proof)||drawingRevisionRef.current!==revision)throw new Error("Presentation changed; preview again.");
+      const res=await fetch("/api/preso/document-preview",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...proof,revision,document})});
+      const result=await res.json();
+      if(!sameDocumentSession(manualProof(),proof)||drawingRevisionRef.current!==revision)return;
+      if(!res.ok)throw new Error(result.error||"Document preview unavailable.");
+      setDocumentStage(result);setDocumentNotice("Document preview ready. Nothing has changed. Review the incoming elements and explicitly choose merge or replace.");
+    }catch(error){setDocumentNotice("Document not applied. "+(error.message||"Preview unavailable."));}
+    finally{documentBusyRef.current=false;setDocumentBusy(false);}
+  }
+  async function discardDocumentPreview(){
+    const stage=documentStage,proof=manualProof();
+    if(documentBusyRef.current||documentPendingRef.current)return;
+    setDocumentStage(null);setDocumentFile(null);
+    if(!stage||!proof){setDocumentNotice("Local preview discarded; nothing changed.");return;}
+    documentBusyRef.current=true;setDocumentBusy(true);
+    try{
+      const res=await fetch("/api/preso/document-discard",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...proof,revision:stage.revision,token:stage.token})});
+      if(!res.ok)throw new Error();
+      setDocumentNotice("Document preview discarded; nothing changed.");
+    }catch{setDocumentNotice("Local preview discarded; server preview clearance unconfirmed. No drawing action was sent.");}
+    finally{documentBusyRef.current=false;setDocumentBusy(false);}
+  }
+  async function sendDocumentConfirmation(pending,body,retrying=false){
+    const current=()=>documentPendingRef.current===pending&&sameDocumentSession(manualProof(),pending);
+    try{
+      const res=await fetch("/api/preso/document-confirm",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+      const result=await res.json();if(!current())return;
+      if(res.ok&&result.ok&&result.generation===pending.generation&&result.sessionId===pending.sessionId&&result.revision>pending.revision){
+        if(clearDocumentOutcome(pending))setDocumentNotice("Document accepted; inspect the native canvas and exact revision.");
+      }else if(!retrying&&[400,409].includes(res.status)&&result.outcome==="rejected"){
+        if(clearDocumentOutcome(pending))setDocumentNotice("Document rejected; nothing was applied. "+result.error);
+      }else setDocumentNotice("Document completion unconfirmed. Check its original outcome; nothing will be resent automatically.");
+    }catch{if(current())setDocumentNotice("Document completion unconfirmed. Check its original outcome; nothing will be resent automatically.");}
+  }
+  async function confirmDocument(disposition){
+    const stage=documentStage,proof=manualProof();
+    if(!stage||!stage[disposition]?.ready||!proof||drawingRevisionRef.current!==stage.revision||documentPendingRef.current||imagePendingRef.current||documentBusyRef.current||imageBusyRef.current)return;
+    documentBusyRef.current=true;setDocumentBusy(true);
+    try{
+      const pending={generation:proof.generation,sessionId:proof.sessionId,revision:stage.revision,requestId:crypto.randomUUID()};
+      retainDocumentOutcome(pending);
+      const body={...proof,revision:stage.revision,requestId:pending.requestId,token:stage.token,disposition};
+      documentBodyRef.current=body;
+      await sendDocumentConfirmation(pending,body);
+    }catch(error){setDocumentNotice(documentPendingRef.current?"Document completion unconfirmed. Check outcome.":"Document not submitted. "+error.message);}
+    finally{documentBusyRef.current=false;setDocumentBusy(false);}
+  }
+  async function checkDocumentOutcome(){
+    const pending=documentPendingRef.current,proof=manualProof();
+    if(!pending||!sameDocumentSession(proof,pending)||documentBusyRef.current)return;
+    documentBusyRef.current=true;setDocumentBusy(true);
+    try{
+      const res=await fetch("/api/preso/document-status",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...proof,revision:pending.revision,requestId:pending.requestId})});
+      const result=await res.json();
+      if(documentPendingRef.current!==pending||!sameDocumentSession(manualProof(),pending))return;
+      if(res.ok&&result.requestId===pending.requestId&&result.submittedRevision===pending.revision&&result.generation===pending.generation&&result.sessionId===pending.sessionId){
+        if(result.status==="accepted"&&clearDocumentOutcome(pending))setDocumentNotice("Document accepted earlier; inspect current scene. Nothing was reapplied.");
+        else if(result.status==="not-accepted"&&clearDocumentOutcome(pending))setDocumentNotice("Document was not accepted at the submitted revision. Preview again if wanted.");
+        else setDocumentNotice("Document completion still unconfirmed. Check again or explicitly retry the same confirmation if available.");
+      }else setDocumentNotice("Document completion unconfirmed; outcome check unavailable.");
+    }catch{if(documentPendingRef.current===pending)setDocumentNotice("Document completion unconfirmed; outcome check unavailable.");}
+    finally{documentBusyRef.current=false;setDocumentBusy(false);}
+  }
+  async function retryDocument(){
+    const body=documentBodyRef.current,pending=documentPendingRef.current,proof=manualProof();
+    if(!body||!pending||!sameDocumentSession(proof,pending)||documentBusyRef.current)return;
+    documentBusyRef.current=true;setDocumentBusy(true);
+    try{await sendDocumentConfirmation(pending,{...body,connectionId:proof.connectionId},true);}
+    finally{documentBusyRef.current=false;setDocumentBusy(false);}
+  }
+  function exportEditableDocument(){
+    const canvas=apiRef.current,packet=drawingSceneRef.current;
+    if(!canvas||!currentDrawingScene(packet)||renderedDrawingRevisionRef.current!==packet.revision||renderedDrawingElementsRef.current!==packet.elements)return;
+    const revision=packet.revision;
+    try{
+      const native=canvas.getSceneElements().filter(e=>!e.isDeleted),allFiles=canvas.getFiles();
+      const checked=inspectDrawingPacket(packet,native,allFiles);
+      if(!checked.matches){
+        renderedDrawingRevisionRef.current=null;renderedDrawingElementsRef.current=[];setNativeDrawingSummary(checked.summary);
+        throw new Error("Current native scene or measured text dimensions are not confirmed.");
+      }
+      const files=Object.fromEntries(native.filter(e=>e.type==="image").map(e=>[e.fileId,allFiles[e.fileId]]));
+      let contents=serializeAsJSON(native,{viewBackgroundColor:canvas.getAppState().viewBackgroundColor},files,"local");
+      if(textProfile&&documentNeedsProfile(native,textProfile)){const doc=JSON.parse(contents);doc.autoPresoTextProfile=textProfile;contents=JSON.stringify(doc);}
+      const blob=new Blob([contents],{type:"application/vnd.excalidraw+json"});
+      const localURL=URL.createObjectURL(blob),a=document.createElement("a");
+      a.href=localURL;a.download="autopreso-revision-"+revision+".excalidraw";a.click();setTimeout(()=>URL.revokeObjectURL(localURL),1000);
+      setDocumentNotice("Editable Excalidraw download requested for revision "+revision+". Check your browser downloads.");
+    }catch(error){setDocumentNotice("Document not exported. "+error.message);}
+  }
+
+  async function exportRenderedDrawing(format){
+    const canvas=apiRef.current,packet=drawingSceneRef.current;
+    if(renderedExportBusyRef.current||!canvas||!currentDrawingScene(packet)||renderedDrawingRevisionRef.current!==packet.revision||renderedDrawingElementsRef.current!==packet.elements)return;
+    renderedExportBusyRef.current=true;setRenderedExportBusy(true);setRenderedExportNotice("");
+    try{
+      const native=canvas.getSceneElements().filter(e=>!e.isDeleted),allFiles=canvas.getFiles(),checked=inspectDrawingPacket(packet,native,allFiles);
+      if(!checked.matches){
+        renderedDrawingRevisionRef.current=null;renderedDrawingElementsRef.current=[];setNativeDrawingSummary(checked.summary);
+        throw new Error("Current native scene or measured text dimensions are not confirmed.");
+      }
+      const options=normalizeRenderedExportOptions(renderedOptions),selectedIds=()=>Object.entries(canvas.getAppState().selectedElementIds??{}).filter(([,value])=>value===true).map(([id])=>id);
+      const scope=selectRenderedContent(native,selectedIds(),options.scope),selectionIdentity=JSON.stringify(scope.selection);
+      const reachable=(elements,source)=>Object.fromEntries(elements.filter(e=>e.type==="image").map(e=>[e.fileId,source[e.fileId]]));
+      const files=reachable(scope.elements,allFiles),appearance=renderedExportAppearance(canvas.getAppState(),options);
+      const sceneIdentity=JSON.stringify(native),fileIdentity=JSON.stringify(files),appearanceIdentity=JSON.stringify(appearance);
+      const current=()=>{
+        if(!currentDrawingScene(packet)||apiRef.current!==canvas||renderedDrawingRevisionRef.current!==packet.revision||renderedDrawingElementsRef.current!==packet.elements)return false;
+        try{
+          const now=canvas.getSceneElements().filter(e=>!e.isDeleted),nowFiles=canvas.getFiles();
+          const latest=selectRenderedContent(now,selectedIds(),options.scope);
+          return JSON.stringify(now)===sceneIdentity&&JSON.stringify(latest.selection)===selectionIdentity&&JSON.stringify(reachable(latest.elements,nowFiles))===fileIdentity&&JSON.stringify(renderedExportAppearance(canvas.getAppState(),options))===appearanceIdentity&&inspectDrawingPacket(packet,now,nowFiles).matches;
+        }catch{return false;}
+      };
+      const snapshot=structuredClone(scope.elements),exportingFrame=scope.frameId?snapshot.find(e=>e.id===scope.frameId):null;
+      const blob=await createRenderedExport({format,native:snapshot,files:structuredClone(files),appearance,current,portableFontFiles:[...portableFontFiles,...portableProfileFonts.filter(f=>!portableFontFiles.some(x=>x.name===f.name))],padding:options.padding,exportingFrame},{exportToBlob,exportToSvg,getCommonBounds,fontSet:document.fonts,fontFamilies:FONT_FAMILY,fontDocument:document,FontFaceClass:FontFace,serializeSvg:svg=>new XMLSerializer().serializeToString(svg)});
+      if(!current())throw new Error("Current drawing or export appearance changed (including the selected objects). Retry the current revision.");
+      const localURL=URL.createObjectURL(blob),a=document.createElement("a");
+      a.href=localURL;a.download="autopreso-revision-"+packet.revision+(options.scope==="whole"?"":"-"+options.scope)+(options.scale===1?"":"-"+options.scale+"x")+"."+format;
+      // Preserve the local Blob until the browser can initiate the download.
+      // The browser, not the app, owns destination and completion.
+      document.body.append(a);try{a.click();}finally{a.remove();setTimeout(()=>URL.revokeObjectURL(localURL),30000);}
+      setRenderedExportNotice("Rendered "+format.toUpperCase()+" download requested for revision "+packet.revision+". Check your browser downloads.");
+    }catch(error){
+      const now=manualProof();
+      if(now?.generation===packet.generation&&now.sessionId===packet.sessionId&&now.connectionId===packet.connectionId)setRenderedExportNotice("Rendered export not downloaded. "+error.message);
+    }
+    finally{renderedExportBusyRef.current=false;setRenderedExportBusy(false);}
+  }
+
+  async function submitDrawingBatch(event) {
+    event.preventDefault();
+    const proof = manualProof();
+    if (!proof || inputModeRef.current !== "drawing" || modeRef.current !== "live" ||
+        !Number.isInteger(drawingRevisionRef.current) || drawingSubmittingRef.current) return;
+    const draft = drawingDraft.trim();
+    if (!draft) return;
+    let operations;
+    try { operations = JSON.parse(draft); }
+    catch { setError("Paste a valid JSON array of drawing operations."); return; }
+    if (!Array.isArray(operations)) { setError("The drawing batch must be a JSON array."); return; }
+    let pending = drawingRequestRef.current;
+    if (!pending || pending.draft !== draft || pending.body.generation !== proof.generation || pending.body.sessionId !== proof.sessionId) {
+      pending = {draft, body: {...proof, revision: drawingRevisionRef.current, requestId: crypto.randomUUID(), operations}};
+      drawingRequestRef.current = pending;
+    }
+    drawingSubmittingRef.current = true;
+    setDrawingSubmitting(true);
+    setDrawingNotice("");
+    setError("");
+    try {
+      const res = await fetch("/api/preso/drawing", {
+        method: "POST", headers: {"content-type":"application/json"},
+        body: JSON.stringify(pending.body),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || "Drawing submission failed.");
+      if (manualProof()?.generation === pending.body.generation && drawingRequestRef.current === pending) {
+        setDrawingDraft("");
+        drawingRequestRef.current = null;
+        setDrawingNotice(body.viewOnly ? (body.duplicate?"View request already accepted; inspect current view.":body.rendered?"View applied to this browser.":body.warning||"Native browser view not confirmed.") : body.duplicate ? "Batch already accepted." : "Drawing batch applied.");
+      }
+    } catch (error) {
+      if (manualProof()?.generation === pending.body.generation && drawingRequestRef.current === pending) {
+        setError(error.message + " Review the current revision and edit the draft for a new request, or retry unchanged after an uncertain send.");
+      }
+    } finally {
+      drawingSubmittingRef.current = false;
+      setDrawingSubmitting(false);
+    }
+  }
+
   async function backToStaging() {
     setError("");
     if (listening) await stopListening();
     try {
-      const res = await fetch("/api/preso/back-to-staging", { method: "POST" });
+      const res = await fetch("/api/preso/back-to-staging", manualPostOptions());
       if (!res.ok) throw new Error(`Back to staging failed (${res.status})`);
       // Server broadcasts mode=staging; the WS handler restores the staged scene.
     } catch (err) {
@@ -513,7 +1084,7 @@ function App() {
         if (listening) await stopListening();
         clearTimeout(captionTimerRef.current);
         setCaptionText("");
-        const res = await fetch("/api/session/reset", { method: "POST" });
+        const res = await fetch("/api/session/reset", manualPostOptions());
         if (!res.ok) throw new Error(`Reset failed (${res.status})`);
       }
     } catch (err) {
@@ -523,7 +1094,32 @@ function App() {
     }
   }
 
-  function applyScene(elements, { recenter = false } = {}) {
+  // The same exact native/measurement receipt governs rendering and file
+  // export; recheck at export against the current packet and renderer.
+  function inspectDrawingPacket(packet,native,files){
+    const checked=inspectNativeDrawing(packet.elements,native,packet.revision,packet.assets,files,curveLabelsFor(packet.elements));
+    const expected=packet.measuredText;
+    const ids=Array.isArray(expected)?expected.map(m=>m?.id):[];
+    const measurementsMatch=Array.isArray(expected)&&new Set(ids).size===ids.length&&expected.every(m=>typeof m?.id==="string"&&Number.isFinite(m.width)&&m.width>0&&Number.isFinite(m.height)&&m.height>0&&
+      native.some(e=>e.id===m.id&&e.type==="text"&&!e.containerId&&Math.abs(e.width-m.width)<0.01&&Math.abs(e.height-m.height)<0.01));
+    // Existing line-layout imports need their native renderer's actual
+    // wrapped height confirmed even on later non-measured moves/reconnect.
+    const fixedMatch=packet.elements.filter(e=>e.type==="text"&&e.fixedWidth!==undefined).every(e=>{
+      const n=native.find(x=>x.id===e.id),[fresh]=projectNativeDrawing([e],convertToExcalidrawElements,restoreElements);
+      return n&&fresh&&n.autoResize===false&&fresh.autoResize===false&&n.originalText===e.text&&fresh.originalText===e.text&&
+        n.text===e.wrappedText&&fresh.text===e.wrappedText&&Math.abs(n.width-fresh.width)<.01&&Math.abs(n.height-fresh.height)<.01;
+    });
+    const sourceCurves=packet.sourceCurveLabels??[];
+    const sourceCurvesMatch=Array.isArray(sourceCurves)&&new Set(sourceCurves.map(m=>m.id)).size===sourceCurves.length&&sourceCurves.every(m=>{
+      const arrow=native.find(e=>e.id===m.id&&e.type==="arrow"),label=native.find(e=>e.id===m.labelId&&e.containerId===m.id);
+      return arrow&&label&&arrow.seed===m.seed&&["x","y","width","height"].every(k=>Number.isFinite(m[k])&&Math.abs(m[k]-label[k])<.01);
+    });
+    const freshMetricsMatch=standaloneNativeMetricsMatch(packet.elements,native,es=>projectNativeDrawing(es,convertToExcalidrawElements,restoreElements));
+    const matches=checked.matches&&measurementsMatch&&fixedMatch&&sourceCurvesMatch&&freshMetricsMatch;
+    return {matches,summary:{...checked.summary,matches,...(!freshMetricsMatch?{nativeTextMetricsMatched:false}:{}),measuredText:{ids,matches:measurementsMatch},...(packet.elements.some(e=>e.fixedWidth!==undefined)?{fixedTextMatched:fixedMatch}:{}),...(sourceCurves.length?{sourceCurveLabelsMatched:sourceCurvesMatch}:{})}};
+  }
+
+  function applyScene(elements, { recenter = false,drawingPacket=null } = {}) {
     const excalidrawAPI = apiRef.current;
     if (!excalidrawAPI || !Array.isArray(elements)) return;
     const looksNative =
@@ -536,20 +1132,191 @@ function App() {
     // focus_ids; if we let Excalidraw rewrite them, the frontend's
     // scene.filter(el => focusIds.includes(el.id)) finds nothing and
     // scrollToContent silently fits the full canvas instead.
-    const renderable = looksNative
-      ? elements
-      : convertToExcalidrawElements(elements, { regenerateIds: false });
-    excalidrawAPI.updateScene({
-      elements: renderable,
-      appState: { viewBackgroundColor: "#fffdf8" },
-    });
-    if (recenter && renderable.length > 0) {
-      // Defer so updateScene's commit is flushed before scrollToContent measures bounds.
-      requestAnimationFrame(() =>
-        excalidrawAPI.scrollToContent(undefined, { animate: false }),
-      );
+    const drawingLive=inputModeRef.current==="drawing"&&modeRef.current==="live";
+    if(drawingLive&&(looksNative||!currentDrawingScene(drawingPacket)))return;
+    let renderable;
+    try{
+      renderable = drawingLive
+        ? projectNativeDrawing(elements,convertToExcalidrawElements,restoreElements)
+        : looksNative
+        ? elements
+        : convertToExcalidrawElements(elements, { regenerateIds: false });
+    }catch(error){
+      if(!drawingLive)throw error;
+      // Preserve the last known visible native scene on a failed candidate
+      // projection. It is not a render receipt for the newer server revision.
+      renderedDrawingRevisionRef.current=null;
+      renderedDrawingElementsRef.current=[];
+      setNativeDrawingSummary({revision:drawingPacket.revision,matches:false,error:"Native drawing projection not confirmed; previous visible scene retained."});
+      setDrawingNotice("Native drawing projection not confirmed. Inspect the current drawing revision.");
+      return;
     }
-    scheduleWhiteboardScreenshot();
+    if(drawingLive){
+      // Freeze scalar native projection before updateScene can mutate it.
+      projectedCurveLabelsRef.current={elements,geometry:captureCurveLabelGeometry(elements,renderable)};
+      // View preferences stay browser-local across ordinary scene revisions.
+      // Preserve only selection IDs still present; never infer an edit target.
+      const appState=drawingViewResetRef.current
+        ? {viewBackgroundColor:"#fffdf8",theme:"light",gridModeEnabled:false,zoom:{value:1},scrollX:0,scrollY:0,selectedElementIds:{},selectedGroupIds:{}}
+        : {selectedElementIds:Object.fromEntries(Object.entries(excalidrawAPI.getAppState().selectedElementIds??{}).filter(([id,value])=>value===true&&renderable.some(e=>e.id===id&&!e.containerId))),selectedGroupIds:{}};
+      drawingViewResetRef.current=false;
+      const existing=excalidrawAPI.getFiles();
+      const assets=Object.values(drawingPacket.assets).filter(a=>existing[a.id]?.dataURL!==a.dataURL).map(({id,mimeType,dataURL,created})=>({id,mimeType,dataURL,created}));
+      if(assets.length)excalidrawAPI.addFiles(assets);
+      excalidrawAPI.updateScene({elements:renderable,appState,captureUpdate:CaptureUpdateAction.NEVER});
+    }else excalidrawAPI.updateScene({elements:renderable,appState:{viewBackgroundColor:"#fffdf8"}});
+    if (recenter && renderable.length > 0 && (!drawingLive||!drawingViewportEstablishedRef.current)) {
+      // Defer so updateScene's commit is flushed before scrollToContent measures bounds.
+      requestAnimationFrame(()=>{
+        if(drawingLive){
+          if(!currentDrawingScene(drawingPacket)||apiRef.current!==excalidrawAPI||drawingViewportEstablishedRef.current)return;
+          drawingViewportEstablishedRef.current=true;
+        }
+        excalidrawAPI.scrollToContent(undefined,{animate:false});
+      });
+    }
+    if (drawingLive) {
+      // Verify the original renderer's native objects and binding metadata
+      // after conversion, without taking a screenshot or sending canvas data.
+      const revision = drawingPacket.revision;
+      requestAnimationFrame(() => {
+        if (!currentDrawingScene(drawingPacket)||apiRef.current!==excalidrawAPI) return;
+        const native = excalidrawAPI.getSceneElements().filter((element) => !element.isDeleted);
+        const {matches,summary}=inspectDrawingPacket(drawingPacket,native,excalidrawAPI.getFiles());
+        renderedDrawingRevisionRef.current=matches?revision:null;
+        renderedDrawingElementsRef.current=matches?elements:[];
+        setNativeDrawingSummary(summary);
+        if (localControlAllowedRef.current && currentDrawingScene(drawingPacket) && matches && Number.isInteger(revision)) wsRef.current.send(JSON.stringify({type:"local-control:rendered",generation:drawingPacket.generation,sessionId:drawingPacket.sessionId,revision}));
+      });
+    } else if(inputModeRef.current!=="drawing") scheduleWhiteboardScreenshot();
+  }
+
+  async function measureDrawingText(message){
+    const proof=manualProof(),api=apiRef.current;
+    const isCurrent=()=>{const p=manualProof();return !!p&&p.connectionId===proof?.connectionId&&p.generation===message.generation&&p.sessionId===message.sessionId&&
+      modeRef.current==="live"&&drawingRevisionRef.current===message.revision&&renderedDrawingRevisionRef.current===message.revision&&Date.now()<=message.expiresAt&&
+      (!message.enrollmentId||localControlInfoRef.current?.enrollmentId===message.enrollmentId);};
+    const report=(metrics,layouts,releases)=>{if(isCurrent())wsRef.current.send(JSON.stringify({type:"drawing-text:measured",generation:message.generation,sessionId:message.sessionId,revision:message.revision,requestId:message.requestId,measureId:message.measureId,metrics,...(layouts?{layouts}:{}),...(releases?.length?{releases}:{})}));};
+    if(!api||!isCurrent())return;
+    try{
+      // Never load a new font or infer metrics in the server. The actual
+      // renderer's glyph-specific readiness and public conversion must agree
+      // with the currently rendered standalone native text dimensions.
+      await document.fonts.ready;
+      if(!isCurrent())return;
+      const native=api.getSceneElements().filter(e=>!e.isDeleted),semantic=renderedDrawingElementsRef.current,packet=drawingSceneRef.current;
+      if(!currentDrawingScene(packet)||apiRef.current!==api||!inspectDrawingPacket(packet,native,api.getFiles()).matches){report(null);return;}
+      const prospective=message.prospective??[];
+      if(!Array.isArray(prospective)||new Set(prospective.map(m=>m?.id)).size!==prospective.length||
+         prospective.some(m=>!message.ids.includes(m?.id)||!Number.isFinite(m.fontSize)||m.fontSize<12||m.fontSize>64||
+           !Number.isInteger(m.fontFamily)||typeof m.text!=="string"||!["left","center","right"].includes(m.textAlign)||
+           m.cloneId!==undefined&&(typeof m.cloneId!=="string"||m.cloneId===m.id||!Number.isFinite(m.x)||!Number.isFinite(m.y))))throw new Error("Invalid prospective text measurement.");
+      const metrics=message.ids.map(id=>{
+        const n=native.find(e=>e.id===id&&e.type==="text"&&!e.containerId),s=semantic.find(e=>e.id===id&&e.type==="text");
+        if(!n||!s)throw new Error("Missing native standalone text.");
+        const family=Object.keys(FONT_FAMILY).find(k=>FONT_FAMILY[k]===n.fontFamily);
+        if(!family||!document.fonts.check(`${n.fontSize}px \"${family}\"`,n.text))throw new Error("Native text font not confirmed ready.");
+        if(s.fixedWidth!==undefined&&containsIndicText(s.text)&&!qualifiedWrapFonts(document.fonts,family,n.fontSize,s.text))throw new Error("Native Hindi/Telugu font is not confirmed ready.");
+        const [fresh]=projectNativeDrawing([s],convertToExcalidrawElements,restoreElements);
+        if(!fresh||Math.abs(n.width-fresh.width)>=0.01||Math.abs(n.height-fresh.height)>=0.01)throw new Error("Native dimensions changed since rendering.");
+        const target=prospective.find(m=>m.id===id);
+        let targetDimensions;
+        if(target){
+          // Explicit font operations remain integer-only. A content-only edit
+          // may retain a previously admitted native-derived fractional size.
+          if(!Number.isInteger(target.fontSize)&&target.fontSize!==s.fontSize)throw new Error("Prospective fractional font size must retain the admitted native size.");
+          const nextFamily=Object.keys(FONT_FAMILY).find(k=>FONT_FAMILY[k]===target.fontFamily);
+          if(!nextFamily||!document.fonts.check(`${target.fontSize}px "${nextFamily}"`,target.text))throw new Error("Prospective native text font not ready.");
+          // Pure conversion of the admitted semantic descriptor, not a
+          // temporary displayed scene or a server-side width estimate.
+          const [candidate]=projectNativeDrawing([{...s,id:target.cloneId??s.id,x:target.x??s.x,y:target.y??s.y,
+            text:target.text,fontSize:target.fontSize,fontFamily:target.fontFamily,textAlign:target.textAlign}],convertToExcalidrawElements,restoreElements);
+          if(!candidate||candidate.type!=="text"||candidate.id!==(target.cloneId??id)||!Number.isFinite(candidate.width)||!Number.isFinite(candidate.height)||candidate.width<=0||candidate.height<=0||candidate.fontSize!==target.fontSize||candidate.fontFamily!==target.fontFamily||candidate.textAlign!==target.textAlign||candidate.originalText!==target.text)
+            throw new Error("Prospective native text dimensions not observed.");
+          if(target.cloneId&&(Math.abs(candidate.x-target.x)>.01||Math.abs(candidate.y-target.y)>.01||
+             Math.abs((candidate.angle??0)-(s.angle??0))>.001||
+             s.fixedWidth!==undefined&&(candidate.autoResize!==false||candidate.text!==s.wrappedText||Math.abs(candidate.width-s.fixedWidth)>.01)))
+            throw new Error("Remapped native clone geometry does not agree with the source.");
+          targetDimensions={width:candidate.width,height:candidate.height,...(target.cloneId?{cloneId:target.cloneId}:{})};
+        }
+        return {id:n.id,width:n.width,height:n.height,...(target?{prospective:targetDimensions}:{})};
+      });
+      const layouts=(message.layouts??[]).map(request=>observeFixedTextLayout(request,convertToExcalidrawElements,restoreElements,document.fonts,FONT_FAMILY));
+      const releases=(message.releases??[]).map(request=>{
+        // Read the CURRENT verified native bound label, then observe the
+        // standalone original text dimensions without modifying the canvas.
+        const n=native.find(e=>e.type==="text"&&e.id===request.labelId&&e.containerId===request.containerId),d=request.descriptor;
+        if(!n||!d||d.type!=="text"||d.id!==request.id||n.originalText!==d.text||
+           n.fontFamily!==d.fontFamily||n.fontSize!==d.fontSize||n.textAlign!==d.textAlign||
+           n.strokeColor!==d.strokeColor||n.opacity!==d.opacity||Math.abs((n.angle??0)-(d.angle??0))>.001||
+           !Number.isFinite(n.x)||!Number.isFinite(n.y))throw new Error("Current native bound label differs from the admitted text.");
+        const family=Object.keys(FONT_FAMILY).find(k=>FONT_FAMILY[k]===d.fontFamily);
+        if(!family||!document.fonts.check(`${d.fontSize}px "${family}"`,d.text))throw new Error("Native label font is not ready.");
+        const [candidate]=projectNativeDrawing([{...d,x:n.x,y:n.y}],convertToExcalidrawElements,restoreElements);
+        if(!candidate||candidate.id!==d.id||candidate.type!=="text"||candidate.containerId||candidate.text!==d.text||
+           !Number.isFinite(candidate.width)||!Number.isFinite(candidate.height)||candidate.width<=0||candidate.height<=0)
+          throw new Error("Native released text dimensions were not observed.");
+        return {id:request.id,containerId:request.containerId,labelId:request.labelId,x:n.x,y:n.y,width:candidate.width,height:candidate.height};
+      });
+      report(metrics,layouts,releases);
+    }catch{report(null);}
+  }
+  async function measureCandidateText(message){
+    const proof=manualProof(),api=apiRef.current;
+    const isCurrent=()=>{const p=manualProof();return !!p&&p.connectionId===proof?.connectionId&&p.generation===message.generation&&p.sessionId===message.sessionId&&
+      modeRef.current==="live"&&drawingRevisionRef.current===message.revision&&renderedDrawingRevisionRef.current===message.revision&&Date.now()<=message.expiresAt;};
+    const report=metrics=>{if(isCurrent())wsRef.current.send(JSON.stringify({type:"drawing-document:text-measured",generation:message.generation,sessionId:message.sessionId,revision:message.revision,requestId:message.requestId,measureId:message.measureId,metrics}));};
+    if(!api||!isCurrent())return;
+    try{
+      await document.fonts.ready;
+      if(!isCurrent())return;
+      const packet=drawingSceneRef.current;
+      if(apiRef.current!==api||!currentDrawingScene(packet)||!inspectDrawingPacket(packet,api.getSceneElements().filter(e=>!e.isDeleted),api.getFiles()).matches){report(null);return;}
+      if(!Array.isArray(message.descriptors)||message.descriptors.length>128||new Set(message.descriptors.map(d=>d.id)).size!==message.descriptors.length)throw new Error("Invalid candidate descriptors.");
+      const metrics=message.descriptors.map(d=>{
+        if(d.type!=="text"||Object.hasOwn(d,"width")||Object.hasOwn(d,"height")||Object.hasOwn(d,"boundElements"))throw new Error("Unsupported candidate text descriptor.");
+        const family=Object.keys(FONT_FAMILY).find(k=>FONT_FAMILY[k]===d.fontFamily);
+        if(!family||!document.fonts.check(`${d.fontSize}px "${family}"`,d.text))throw new Error("Candidate font not confirmed ready.");
+        if(d.fixedWidth!==undefined&&containsIndicText(d.text)){
+          const layout=observeFixedTextLayout(d,convertToExcalidrawElements,restoreElements,document.fonts,FONT_FAMILY);
+          if(layout.wrappedText!==d.wrappedText)throw new Error("Current native Hindi/Telugu line layout is not confirmed.");
+        }
+        const [candidate]=projectNativeDrawing([d],convertToExcalidrawElements,restoreElements);
+        if(!candidate||candidate.id!==d.id||candidate.type!=="text"||!(candidate.width>0)||!(candidate.height>0)||!Number.isFinite(candidate.width)||!Number.isFinite(candidate.height))throw new Error("Candidate dimensions not observed.");
+        if(d.fixedWidth!==undefined&&(candidate.autoResize!==false||Math.abs(candidate.width-d.fixedWidth)>.01||candidate.originalText!==d.text||candidate.text!==d.wrappedText))throw new Error("Candidate fixed-width native layout not observed.");
+        return {id:d.id,width:candidate.width,height:candidate.height};
+      });
+      report(metrics);
+    }catch{report(null);}
+  }
+  function applyDrawingView(message){
+    const proof=manualProof(),api=apiRef.current;
+    const isCurrent=()=>{const p=manualProof();return !!p&&p.connectionId===proof?.connectionId&&p.generation===message.generation&&p.sessionId===message.sessionId&&
+      modeRef.current==="live"&&drawingRevisionRef.current===message.revision&&renderedDrawingRevisionRef.current===message.revision&&Date.now()<=message.expiresAt&&
+      (!message.enrollmentId||localControlInfoRef.current?.enrollmentId===message.enrollmentId);};
+    const report=(rendered,summary=null)=>{if(!isCurrent())return;setNativeViewSummary({revision:message.revision,requestId:message.requestId,rendered,...summary});
+      wsRef.current.send(JSON.stringify({type:"drawing-view:rendered",generation:message.generation,sessionId:message.sessionId,revision:message.revision,requestId:message.requestId,rendered}));};
+    if(!api||!isCurrent())return;
+    let view;
+    try{
+      view=prepareNativeView(api,message.operation,{getCommonBounds,zoomToFitBounds,CaptureUpdateAction});
+      // Explicit viewport intent, even before the first document edit, owns
+      // the local viewport. Do not overwrite it with the delayed default
+      // first-draw centering; color/theme/grid/selection alone do not own it.
+      if(message.operation.type==="fit_view"||["scrollX","scrollY","zoom"].some(key=>Object.hasOwn(message.operation,key)))drawingViewportEstablishedRef.current=true;
+      view.run();
+    }
+    catch{report(false);return;}
+    let frames=0;
+    const verify=()=>{
+      if(!isCurrent())return;
+      const observed=viewSnapshot(api.getAppState());
+      const unchanged=inspectNativeDrawing(renderedDrawingElementsRef.current,api.getSceneElements().filter(e=>!e.isDeleted),message.revision,drawingAssetsRef.current,api.getFiles(),curveLabelsFor(renderedDrawingElementsRef.current)).matches;
+      if(unchanged&&view.check(observed))report(true,{...observed,...(view.fitIds?{fitIds:view.fitIds,bounds:view.bounds}:{})});
+      else if(++frames<8)requestAnimationFrame(verify);
+      else report(false,observed);
+    };
+    requestAnimationFrame(verify);
   }
 
   function applyWhiteboardViewportCommand(command) {
@@ -599,7 +1366,7 @@ function App() {
   }
 
   async function sendWhiteboardScreenshot() {
-    if (modeRef.current !== "live") return;
+    if (modeRef.current !== "live" || inputModeRef.current === "drawing") return;
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try {
@@ -699,6 +1466,7 @@ function App() {
           appState: { viewBackgroundColor: "#fffdf8" },
         },
         onChange: handleExcalidrawChange,
+        ...(inputMode === "drawing" ? {viewModeEnabled: true} : {}),
       }),
       React.createElement(
         "div",
@@ -745,7 +1513,7 @@ function App() {
                 onClick: () => {
                   if (mode !== "staging") backToStaging();
                 },
-                disabled: presoStarting,
+                disabled: presoStarting || inputMode === "loading" || ((inputMode === "text" || inputMode === "drawing") && !manualReady),
                 title: "Staging mode",
                 "aria-pressed": mode === "staging",
               },
@@ -759,7 +1527,7 @@ function App() {
                 onClick: () => {
                   if (mode !== "live") startPreso();
                 },
-                disabled: presoStarting,
+                disabled: !api || presoStarting || inputMode === "loading" || ((inputMode === "text" || inputMode === "drawing") && !manualReady),
                 title: presoStarting ? "Starting..." : "Preso mode",
                 "aria-pressed": mode === "live",
               },
@@ -772,7 +1540,9 @@ function App() {
           null,
           mode === "staging"
             ? "Drop keywords, diagrams, or images on the canvas. They will be used as reference during the preso."
-            : "Just talk through your ideas. Let the agent whiteboard for you.",
+            : inputMode === "text"
+              ? "Paste an explicit transcript turn. The configured agent updates the whiteboard."
+              : "Just talk through your ideas. Let the agent whiteboard for you.",
         ),
       ),
       React.createElement(
@@ -784,12 +1554,111 @@ function App() {
               {
                 className: "start-preso",
                 onClick: startPreso,
-                disabled: presoStarting,
+                disabled: !api || presoStarting || inputMode === "loading" || ((inputMode === "text" || inputMode === "drawing") && !manualReady),
               },
               presoStarting ? "Starting..." : "Start Preso →",
             )
           : null,
-        isLive
+        isLive && inputMode === "drawing"
+          ? React.createElement("form", {className:"agent-instructions", onSubmit: submitDrawingBatch},
+              React.createElement("label", {className:"agent-instructions-label", htmlFor:"drawing-batch-input"}, "Drawing operations (JSON array)"),
+              React.createElement("textarea", {
+                id:"drawing-batch-input", className:"agent-instructions-input", rows:7, maxLength:32768,
+                value:drawingDraft, disabled:drawingSubmitting,
+                onChange:(event)=>setDrawingDraft(event.target.value),
+                placeholder:'[{"type":"add_box","id":"a","label":"Example","x":0,"y":0,"width":180,"height":80}]',
+              }),
+              React.createElement("button", {type:"submit", disabled:!manualReady || drawingSubmitting || !drawingDraft.trim() || !Number.isInteger(drawingRevision)}, drawingSubmitting ? "Applying..." : "Apply drawing batch"),
+              React.createElement("p", {className:"agent-instructions-hint", role:"status"}, drawingNotice || "No downstream agent or STT. All live edits use bounded drawing batches."),
+              localControlAllowed ? React.createElement("section",null,
+                React.createElement("p",null,"Allow same-Windows-user local commands only for this connected presentation. Disable to revoke."),
+                React.createElement("button",{type:"button",disabled:!manualReady,onClick:toggleLocalControl},localControlInfo ? "Disable local command control" : "Enable local command control"),
+                React.createElement("pre",{id:"local-control-info",style:{whiteSpace:"pre-wrap"}},localControlInfo ? JSON.stringify({directory:localControlInfo.directory,enrollmentId:localControlInfo.enrollmentId,revision:drawingRevision},null,2) : "Local control disabled")
+              ) : null,
+              React.createElement("section",null,
+                React.createElement("label",{htmlFor:"local-image-file"},"Choose local PNG/JPEG"),
+                React.createElement("input",{id:"local-image-file",type:"file",accept:"image/png,image/jpeg",disabled:insertingImage||Boolean(imagePending)||Boolean(documentPending)||documentBusy,onChange:e=>{if(!imagePendingRef.current)setSelectedImage(e.target.files?.[0]??null);e.target.value="";}}),
+                selectedImage?React.createElement("span",null,"Selected: "+selectedImage.name):null,
+                React.createElement("button",{id:"insert-local-image",type:"button",disabled:!selectedImage||!manualReady||insertingImage||Boolean(imagePending)||Boolean(documentPending)||documentBusy,onClick:insertSelectedImage},insertingImage?"Working...":"Insert selected image"),
+                imagePending?React.createElement(React.Fragment,null,
+                  React.createElement("p",{id:"image-pending-ref"},"Pending "+imagePending.requestId+" at revision "+imagePending.revision),
+                  React.createElement("button",{id:"check-image-outcome",type:"button",disabled:!manualReady||insertingImage,onClick:checkImageOutcome},"Check image outcome"),
+                  imageBodyRef.current?React.createElement("button",{id:"retry-image-outcome",type:"button",disabled:!manualReady||insertingImage,onClick:retryPendingImage},"Retry same submission"):null):null,
+                React.createElement("p",{id:"image-notice",role:"status"},imageNotice)),
+              React.createElement("section",null,
+                React.createElement("button",{id:"export-editable-document",type:"button",disabled:!manualReady||nativeDrawingSummary?.matches!==true||nativeDrawingSummary?.revision!==drawingRevision||documentBusy||Boolean(documentPending),onClick:exportEditableDocument},"Download editable .excalidraw"),
+                React.createElement("label",{htmlFor:"local-document-file"},"Choose local .excalidraw"),
+                React.createElement("input",{id:"local-document-file",type:"file",accept:".excalidraw,application/vnd.excalidraw+json",disabled:documentBusy||Boolean(documentPending)||Boolean(imagePending),onChange:e=>{if(!documentPendingRef.current){setDocumentFile(e.target.files?.[0]??null);setDocumentStage(null);}e.target.value="";}}),
+                documentFile?React.createElement("span",null,"Selected: "+documentFile.name):null,
+                React.createElement("button",{id:"preview-local-document",type:"button",disabled:!documentFile||!manualReady||documentBusy||Boolean(documentPending)||Boolean(imagePending),onClick:previewDocument},"Preview document"),
+                documentStage&&!documentPending?React.createElement(React.Fragment,null,
+                  React.createElement("pre",{id:"document-preview",style:{whiteSpace:"pre-wrap"}},JSON.stringify(documentStage,null,2)),
+                  React.createElement("button",{id:"merge-local-document",type:"button",disabled:documentBusy||Boolean(imagePending)||documentStage.revision!==drawingRevision||!documentStage.merge.ready,onClick:()=>confirmDocument("merge")},"Confirm merge"),
+                  React.createElement("button",{id:"replace-local-document",type:"button",disabled:documentBusy||Boolean(imagePending)||documentStage.revision!==drawingRevision||!documentStage.replace.ready,onClick:()=>confirmDocument("replace")},"Confirm replace entire scene (undo available)"),
+                  React.createElement("button",{type:"button",disabled:documentBusy,onClick:discardDocumentPreview},"Discard preview")):null,
+                documentPending?React.createElement(React.Fragment,null,
+                  React.createElement("p",{id:"document-pending-ref"},"Pending "+documentPending.requestId+" at revision "+documentPending.revision),
+                  React.createElement("button",{id:"check-document-outcome",type:"button",disabled:!manualReady||documentBusy,onClick:checkDocumentOutcome},"Check document outcome"),
+                  documentBodyRef.current?React.createElement("button",{id:"retry-document-outcome",type:"button",disabled:!manualReady||documentBusy,onClick:retryDocument},"Retry same confirmation"):null):null,
+                React.createElement("p",{id:"document-notice",role:"status"},documentNotice)),
+              React.createElement("section",null,
+                React.createElement("label",{htmlFor:"rendered-export-scope"},"Rendered export scope"),
+                React.createElement("select",{id:"rendered-export-scope",value:renderedOptions.scope,disabled:renderedExportBusy,onChange:e=>setRenderedOptions(p=>({...p,scope:e.target.value}))},
+                  React.createElement("option",{value:"whole"},"Whole drawing"),React.createElement("option",{value:"selected"},"Selected objects"),React.createElement("option",{value:"frame"},"Selected frame's owned contents")),
+                React.createElement("label",{htmlFor:"rendered-export-scale"},"Scale"),
+                React.createElement("select",{id:"rendered-export-scale",value:renderedOptions.scale,disabled:renderedExportBusy,onChange:e=>setRenderedOptions(p=>({...p,scale:Number(e.target.value)}))},...[1,2,3].map(n=>React.createElement("option",{key:n,value:n},n+"x"))),
+                React.createElement("label",{htmlFor:"rendered-export-padding"},"Padding (native pixels)"),
+                React.createElement("input",{id:"rendered-export-padding",type:"number",min:0,max:MAX_RENDERED_SIDE/2,step:1,value:renderedOptions.scope==="frame"?0:renderedOptions.padding,disabled:renderedExportBusy||renderedOptions.scope==="frame",onChange:e=>setRenderedOptions(p=>({...p,padding:Number(e.target.value)}))}),
+                React.createElement("label",{htmlFor:"rendered-export-background"},"Include background"),
+                React.createElement("input",{id:"rendered-export-background",type:"checkbox",checked:renderedOptions.background,disabled:renderedExportBusy,onChange:e=>setRenderedOptions(p=>({...p,background:e.target.checked}))}),
+                ...[["enabled","Frames"],["outline","Frame outlines"],["name","Frame names"],["clip","Frame clipping"]].flatMap(([key,title])=>[
+                  React.createElement("label",{key:key+"-label",htmlFor:"rendered-export-frame-"+key},title),
+                  React.createElement("select",{key,id:"rendered-export-frame-"+key,value:renderedOptions.frame[key]===undefined?"current":String(renderedOptions.frame[key]),disabled:renderedExportBusy||renderedOptions.scope==="frame",onChange:e=>{const v=e.target.value;setRenderedOptions(p=>{const frame={...p.frame};if(v==="current")delete frame[key];else frame[key]=v==="true";return {...p,frame};});}},
+                    React.createElement("option",{value:"current"},"Current view"),React.createElement("option",{value:"true"},"On"),React.createElement("option",{value:"false"},"Off"))]),
+                renderedOptions.scope==="frame"?React.createElement("p",null,"Select exactly one frame. Export is limited to its owned contents at native frame bounds, without frame title/outline or padding; unrelated overlapping objects are excluded."):null,
+                React.createElement("button",{id:"export-rendered-png",type:"button",disabled:!manualReady||nativeDrawingSummary?.matches!==true||nativeDrawingSummary?.revision!==drawingRevision||renderedExportBusy||documentBusy||Boolean(documentPending)||insertingImage||Boolean(imagePending),onClick:()=>exportRenderedDrawing("png")},"Download rendered PNG"),
+                React.createElement("button",{id:"export-rendered-svg",type:"button",disabled:!manualReady||nativeDrawingSummary?.matches!==true||nativeDrawingSummary?.revision!==drawingRevision||renderedExportBusy||documentBusy||Boolean(documentPending)||insertingImage||Boolean(imagePending),onClick:()=>exportRenderedDrawing("svg")},"Download portable SVG"),
+                textProfile?React.createElement("small",{id:"indic-native-profile"},textProfile===PORTABLE_INDIC_TAMIL_PROFILE?"Portable Indic v2: Hindi, Telugu and Tamil use the same licensed Noto faces for drawing and export.":"Portable Indic: this presentation draws and exports Hindi and Telugu using the same licensed Noto faces."):null,
+                React.createElement("label",{htmlFor:"portable-svg-fonts"},"Optional: choose local TTF/OTF or exact pinned native WOFF2 fonts you are authorized to embed to preserve SVG text"),
+                React.createElement("input",{id:"portable-svg-fonts",type:"file",accept:".ttf,.otf,.woff2",multiple:true,disabled:renderedExportBusy,onChange:e=>{setPortableFontFiles(Array.from(e.target.files??[]));e.target.value="";}}),
+                portableFontFiles.length?React.createElement("span",null,portableFontFiles.map(f=>f.name).join(", ")):null,
+                React.createElement("p",{id:"rendered-export-notice",role:"status"},renderedExportNotice)),
+              React.createElement("pre", {id:"drawing-scene", style:{whiteSpace:"pre-wrap"}}, JSON.stringify({sessionId:textSessionId,revision:drawingRevision,history:drawingHistory,elements:drawingScene?.elements??[]},null,2)),
+              React.createElement("details", null, React.createElement("summary", null, "Rendered native scene"), React.createElement("pre", {id:"native-drawing-summary",style:{whiteSpace:"pre-wrap"}}, JSON.stringify(nativeDrawingSummary,null,2))),
+              React.createElement("details", null, React.createElement("summary", null, "Last verified browser view"), React.createElement("pre", {id:"native-view-summary",style:{whiteSpace:"pre-wrap"}}, JSON.stringify(nativeViewSummary,null,2))),
+            )
+          : null,
+        isLive && inputMode === "text"
+          ? React.createElement(
+              "form",
+              { className: "agent-instructions", onSubmit: submitTextTurn },
+              React.createElement("label", { className: "agent-instructions-label", htmlFor: "text-turn-input" }, "Transcript turn"),
+              React.createElement("textarea", {
+                id: "text-turn-input",
+                className: "agent-instructions-input",
+                rows: 4, maxLength: 8192,
+                value: textDraft,
+                disabled: textSubmitting,
+                onChange: (event) => setTextDraft(event.target.value),
+                placeholder: "Paste one Dots transcript turn here.",
+              }),
+              React.createElement("button", {
+                type: "submit",
+                disabled: !manualReady || textSubmitting || !textDraft.trim() ||
+                  !Number.isInteger(textSessionId) ||
+                  agentStatus === "thinking" || warmupState.state === "running",
+              }, textSubmitting ? "Submitting..." : "Submit transcript"),
+              React.createElement("p", { className: "agent-instructions-hint", role: "status" },
+                textNotice || "Microphone and STT are disabled. Only explicitly submitted text is sent to your configured agent."),
+              React.createElement("button", {
+                type: "button",
+                className: "fullscreen-toggle",
+                onClick: toggleFullscreen,
+                "aria-label": isFullscreen ? "Exit fullscreen" : "Enter fullscreen",
+              }, fullscreenIcon(isFullscreen)),
+            )
+          : null,
+        isLive && inputMode === "audio"
           ? React.createElement(
               "div",
               { className: "listen-controls" },
@@ -884,7 +1753,11 @@ function App() {
       React.createElement(
         "div",
         { className: "status-card" },
-        statusRow({
+        inputMode === "drawing" ? React.createElement("p", {className:"agent-instructions-hint"}, "Native Dots drawing mode. No agent, microphone, or transcription. Live edits use the batch control; native rendered shapes and bindings are retained.") : null,
+        (inputMode === "text" || inputMode === "drawing") && !manualReady ? React.createElement("p", {role:"status"}, "Disconnected or waiting for current local session.") : null,
+        inputMode === "text" ? React.createElement("p", { className: "agent-instructions-hint" },
+          "Text input mode. No microphone or transcription. Start Preso contacts the configured agent and may use model allowance.") : null,
+        inputMode === "audio" ? statusRow({
           dotState: micState,
           label: "Mic",
           value: micLabel,
@@ -899,8 +1772,8 @@ function App() {
             },
             onCancel: () => setExpandedRow(null),
           }),
-        }),
-        statusRow({
+        }) : null,
+        inputMode === "audio" ? statusRow({
           dotState: sttState,
           label: "Voice",
           value: sttLabel,
@@ -916,8 +1789,8 @@ function App() {
                 onCancel: () => setExpandedRow(null),
               })
             : null,
-        }),
-        statusRow({
+        }) : null,
+        inputMode !== "drawing" ? statusRow({
           dotState: agentState,
           label: "Agent",
           value: agentLabel,
@@ -934,10 +1807,10 @@ function App() {
                 onCancel: () => setExpandedRow(null),
               })
             : null,
-        }),
+        }) : null,
       ),
-      isLive && cost ? React.createElement(CostCard, { cost }) : null,
-      mode === "staging"
+      isLive && inputMode !== "drawing" && cost ? React.createElement(CostCard, { cost }) : null,
+      mode === "staging" && inputMode !== "drawing"
         ? React.createElement(
             "div",
             { className: "agent-instructions" },
@@ -1835,4 +2708,13 @@ async function downscaleBlobByHalf(blob) {
   }
 }
 
-createRoot(document.getElementById("app")).render(React.createElement(App));
+async function mountApp(){
+ const root=document.getElementById("app");
+ try{
+  if(textProfile!==null){
+   portableProfileFonts=await loadPortableIndic(document,textProfile);
+  }
+  createRoot(root).render(React.createElement(App));
+ }catch(err){root.textContent="Presentation not started: "+err.message;}
+}
+mountApp();

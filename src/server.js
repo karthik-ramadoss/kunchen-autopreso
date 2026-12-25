@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {checkDocumentProfile,PORTABLE_INDIC_PROFILE,PORTABLE_INDIC_TAMIL_PROFILE} from "../public/noto-indic-profile.js";
+import { readFileSync, appendFileSync, mkdirSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,13 @@ import { fileURLToPath } from "node:url";
 
 import { generateText, stepCountIs, streamText, tool } from "ai";
 import express from "express";
+import { applyDotsDrawingBatch, drawingBatchSchema, validateCombinedDrawing, drawingOverlapPairs, requiredTextMetrics,prospectiveTextRequests } from "./dots-drawing.js";
+import { parseNativeDocument } from "./drawing-document.js";
+import {labelReleaseRequests,occupiedDrawingIds} from "./label-identity.js";
+import {fixedTextLayoutRequests,validFixedTextLayout} from "./fixed-text-layout.js";
+import { textElementMetricsBound } from "./drawing-geometry.js";
+import { admitSelectedPng,createImageRegistry,selectedImageSchema } from "./drawing-images.js";
+import { startLocalMailbox } from "./local-control.js";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 
@@ -19,7 +27,7 @@ import { createMoonshineTranscription as createDefaultMoonshineTranscription } f
 import { createOpenAITranscription as createDefaultOpenAITranscription } from "./openai-transcription.js";
 import { audioSecondsFromBase64Pcm16 } from "./session-cost.js";
 import { validateAgentInstructions } from "./settings-store.js";
-import { broadcast, createWhiteboardSession } from "./whiteboard-session.js";
+import { broadcast, createWhiteboardSession, isTrivialTranscript } from "./whiteboard-session.js";
 import { detectMalformedLayoutWarnings, normalizeWhiteboardElements } from "./whiteboard-elements.js";
 import { extractWhiteboardKeywords } from "./whiteboard-keywords.js";
 import { applyWhiteboardEditOperations, formatLineNumberedWhiteboard } from "./whiteboard-tools.js";
@@ -29,17 +37,52 @@ const PUBLIC_DIR = path.join(__dirname, "..", "public");
 export const DEFAULT_AGENT_TIMEOUT_MS = 90_000;
 
 export async function startServer(options) {
+  const textInput = options.textInput === true;
+  const dotsDrawing = options.dotsDrawing === true;
+  const textProfile=options.portableIndic==="v2"?PORTABLE_INDIC_TAMIL_PROFILE:options.portableIndic===true?PORTABLE_INDIC_PROFILE:null;
+  const manualInput = textInput || dotsDrawing;
+  const localControlEnabled = options.dotsLocalControl === true;
+  if (localControlEnabled && !dotsDrawing) throw new Error("Local command control requires Dots drawing mode.");
+  if (textInput && dotsDrawing) throw new Error("Text input and Dots drawing modes are mutually exclusive.");
+  if (manualInput && options.host !== "127.0.0.1") {
+    throw new Error("Manual input requires the IPv4 loopback listener.");
+  }
   const app = express();
+  const httpServer = createHttpServer(app);
+  const localHost = () => {
+    const address = httpServer.address();
+    return typeof address === "object" && address ? `127.0.0.1:${address.port}` : "";
+  };
+  const localOrigin = () => `http://${localHost()}`;
+  // The text adapter is for the app's own local browser, not a remotely
+  // callable agent endpoint. Reject off-origin writes and unexpected Hosts.
+  if (manualInput) {
+    app.use((req, res, next) => {
+      if (req.get("host") !== localHost() ||
+          (!["GET", "HEAD"].includes(req.method) && req.get("origin") !== localOrigin())) {
+        return res.status(403).json({ error: "Use the AutoPreso loopback browser page." });
+      }
+      next();
+    });
+  }
   app.use(express.json({ limit: "1mb" }));
+  if(textProfile){
+    if(!dotsDrawing)throw new Error("Portable Indic profile requires an explicit new Dots drawing session.");
+    const index=readFileSync(path.join(PUBLIC_DIR,"index.html"),"utf8").replace("<head>",'<head><meta name="autopreso-text-profile" content="'+textProfile+'">');
+    app.get(["/","/index.html"],(_req,res)=>res.set("Cache-Control","no-store").type("html").send(index));
+  }
   app.use(express.static(PUBLIC_DIR));
 
-  const httpServer = createHttpServer(app);
-  const wss = new WebSocketServer({ server: httpServer, path: "/ws" });
+  const wss = new WebSocketServer({
+    server: httpServer, path: "/ws",
+    ...(manualInput ? { verifyClient: (info) =>
+      info.origin === localOrigin() && info.req.headers.host === localHost() } : {}),
+  });
   const state = createWhiteboardSession({
     options,
     wss,
     runAgent: ({ transcript, state, wss, options }) =>
-      runWhiteboardAgent({
+      dotsDrawing ? Promise.reject(new Error("The Dots drawing mode has no model agent.")) : runWhiteboardAgent({
         transcript,
         state,
         wss,
@@ -49,17 +92,408 @@ export async function startServer(options) {
       }),
   });
 
-  const transcription = await createTranscriptionManager({
+  const transcription = manualInput ? createTextOnlyInput(dotsDrawing) : await createTranscriptionManager({
     options,
     wss,
     queueTranscript: (transcript) => state.queueTranscript(transcript),
     state,
   });
 
+  const generation = manualInput ? randomUUID() : null;
+  const manualClients = new Map();
+  function manualSessionCurrent(body) {
+    return body?.generation === generation &&
+      body?.sessionId === state.session.id &&
+      manualClients.get(body?.connectionId)?.readyState === WebSocket.OPEN;
+  }
+  const rejectManual = (res) => res.status(409).json({ error: "Reload or reconnect the live local browser before continuing." });
+  const modeMessage = () => ({
+    type: "mode", mode: state.mode,
+    ...(manualInput ? { sessionId: state.session.id, generation } : {}),
+  });
+  const configMessage = () => ({
+    type: "config", transcriptionEngine: transcription.getLabel(),
+    ...(manualInput ? { inputMode: dotsDrawing ? "drawing" : "text" } : {}),
+    ...(localControlEnabled ? { localControlEnabled: true } : {}),
+  });
+
+  // At most one explicit speaker turn is outstanding. A retry with the same
+  // request ID is idempotent within its presentation; a stale session is not.
+  let textTurnPending = false;
+  let textStartPending = false;
+  let textSession = state.session.id;
+  const acceptedText = new Map();
+  if (textInput) {
+    app.post("/api/preso/text", (req, res) => {
+      const { sessionId, requestId, text } = req.body ?? {};
+      if (!manualSessionCurrent(req.body)) return rejectManual(res);
+      if (state.mode !== "live" || sessionId !== state.session.id) {
+        return res.status(409).json({ error: "Start or refresh the live presentation first." });
+      }
+      if (typeof requestId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(requestId) ||
+          typeof text !== "string" || text.length > 8192 || isTrivialTranscript(text)) {
+        return res.status(400).json({ error: "Supply a substantive transcript of at most 8192 characters and a request ID." });
+      }
+      if (textSession !== sessionId) {
+        textSession = sessionId;
+        acceptedText.clear();
+      }
+      const trimmed = text.trim();
+      const digest = createHash("sha256").update(trimmed).digest("hex");
+      if (acceptedText.has(requestId)) {
+        return acceptedText.get(requestId) === digest
+          ? res.json({ ok: true, duplicate: true })
+          : res.status(409).json({ error: "This request ID already belongs to another transcript." });
+      }
+      if (textTurnPending || state.agentBusy || state.warmupBusy) {
+        return res.status(409).json({ error: "Wait for the current agent turn or warmup to finish." });
+      }
+      if (acceptedText.size >= 1024) {
+        return res.status(409).json({ error: "Start a new presentation before submitting more turns." });
+      }
+      acceptedText.set(requestId, digest);
+      textTurnPending = true;
+      broadcast(wss, { type: "transcript:committed", text: trimmed });
+      Promise.resolve(state.queueTranscript(trimmed)).finally(() => {
+        textTurnPending = false;
+      }).catch((error) => {
+        broadcast(wss, { type: "error", message: `Whiteboard agent failed: ${error.message}` });
+      });
+      res.status(202).json({ ok: true });
+    });
+  }
+
+  let drawingRevision = 0;
+  const acceptedDrawing = new Map();
+  const acceptedImages = new Map();
+  const acceptedDocuments=new Map();
+  let stagedDocument=null;
+  // Import fidelity expectations belong only to the current document revision,
+  // survive its reconnect, and are never canonical geometry/layout input.
+  let documentTextExpectations=null,documentCurveLabelExpectations=null;
+  const imageRegistry=createImageRegistry();
+  const acceptedView=new Map(),pendingViews=new Map();
+  const finishAllViews=()=>{for(const view of pendingViews.values())view.finish(false);};
+  const historyLimit=32, undoDrawing=[], redoDrawing=[];
+  const historyStatus=()=>({undo:undoDrawing.length,redo:redoDrawing.length});
+  function remember(stack,elements){
+    stack.push(structuredClone(elements));
+    if(stack.length>historyLimit)stack.shift();
+  }
+  const drawingSnapshot = () => ({
+    generation, sessionId: state.session.id, revision: drawingRevision, elements: state.elements,history:historyStatus(),assets:imageRegistry.current(state.elements),
+  });
+  const sceneUpdate = (metrics=documentTextExpectations) => ({
+    type: "whiteboard:update", elements: state.elements,
+    ...(dotsDrawing ? { generation, sessionId: state.session.id, revision: drawingRevision,history:historyStatus(),assets:imageRegistry.current(state.elements,true),...(metrics?{measuredText:[...metrics].map(([id,m])=>({id,...m}))}:{}),...(documentCurveLabelExpectations?{sourceCurveLabels:[...documentCurveLabelExpectations].map(([id,m])=>({id,...m}))}:{}) } : {}),
+  });
+  let mailbox = null;
+  let enrollment = null;
+  let pendingMeasure=null;
+  const revokeLocalControl = () => { const old=enrollment; enrollment=null; old?.awaiting?.finish(false); if(old)pendingViews.get(old.proof.connectionId)?.finish(false); if(old&&pendingMeasure?.localEnrollmentId===old.id)pendingMeasure.finish(null); };
+  const resetDrawingRevision = () => {
+    pendingMeasure?.finish(null);finishAllViews();acceptedView.clear();
+    revokeLocalControl();
+    drawingRevision = 0;
+    acceptedDrawing.clear();acceptedImages.clear();acceptedDocuments.clear();stagedDocument=null;documentTextExpectations=null;documentCurveLabelExpectations=null;
+    undoDrawing.length=0;redoDrawing.length=0;imageRegistry.clear();
+  };
+  if (dotsDrawing) {
+    app.get("/api/preso/drawing", (_req, res) => {
+      if (state.mode !== "live") return res.status(409).json({ error: "Start the live drawing presentation first." });
+      res.json(drawingSnapshot());
+    });
+    const documentProof={generation:z.uuid(),connectionId:z.uuid(),sessionId:z.number().int().nonnegative(),revision:z.number().int().nonnegative()};
+    const documentRequest=z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
+    app.post("/api/preso/document-preview",async(req,res)=>{
+      const parsed=z.strictObject({...documentProof,document:z.unknown()}).safeParse(req.body);
+      if(!parsed.success)return res.status(400).json({error:"Invalid document preview."});
+      const body=parsed.data;
+      if(!manualSessionCurrent(body)||state.mode!=="live"||body.revision!==drawingRevision)return rejectManual(res);
+      if(pendingMeasure)return res.status(409).json({error:"Wait for the current native text measurement."});
+      // A new preview supersedes the previous token before asynchronous work.
+      stagedDocument=null;
+      let targets;
+      try{checkDocumentProfile(body.document,textProfile);targets=parseNativeDocument(body.document,[],{collectTextTargets:true}).candidateText;}
+      catch(error){stagedDocument=null;return res.status(400).json({error:error.message});}
+      let measuredBySource=null;
+      if(targets.length){
+        // Read-only, independently correlated candidate descriptor measurement.
+        // Unlike current-scene editing, these elements are not yet admitted.
+        const context={generation,sessionId:state.session.id,revision:body.revision,requestId:randomUUID(),measureId:randomUUID(),expiresAt:Date.now()+1800};
+        const descriptors=targets.map(t=>t.descriptor);
+        const metrics=await new Promise(resolve=>{
+          const record={...context,purpose:"document-preview",connectionId:body.connectionId,descriptors,prospective:[],localEnrollmentId:null,finish:value=>{
+            clearTimeout(timer);if(pendingMeasure===record)pendingMeasure=null;resolve(value);
+          }};
+          const timer=setTimeout(()=>record.finish(null),1800);pendingMeasure=record;
+          try{manualClients.get(body.connectionId).send(JSON.stringify({type:"drawing-document:measure-text",...context,descriptors}));}
+          catch{record.finish(null);}
+        });
+        if(!metrics||Date.now()>context.expiresAt||!manualSessionCurrent(body)||state.mode!=="live"||drawingRevision!==body.revision)
+          return res.status(409).json({error:"Native candidate text measurement was not confirmed; no drawing change was made."});
+        measuredBySource=new Map(targets.map(t=>[t.source,metrics.get(t.descriptor.id)]));
+      }
+      // Preview stores one bounded validated candidate, never the raw document.
+      const reserved=[...occupiedDrawingIds(state.elements)];
+      const options={};
+      for(const mode of ["replace","merge"]){
+        try{
+          const imported=parseNativeDocument(body.document,mode==="merge"?reserved:[],{measuredBySource});
+          const candidate=validateCombinedDrawing(mode==="merge"?[...state.elements,...imported.elements]:imported.elements);
+          imageRegistry.checkMany(candidate,imported.assets);
+          options[mode]={candidate,imported,summary:{ready:true,remapped:imported.remapped,idMap:imported.idMap,sourceTextMeasurements:[...imported.textMetrics].map(([id,m])=>({id,...m})),sourceCurveLabels:[...imported.curveLabelMetrics].map(([id,m])=>({id,...m})),elementCount:imported.elements.length,imageCount:imported.assets.length,overlapPairs:drawingOverlapPairs(imported.elements),
+            elements:imported.elements.map(e=>({id:e.id,type:e.type,x:e.x,y:e.y,width:e.width,height:e.height,angle:e.angle??0,groupIds:e.groupIds,frameId:e.frameId,label:e.label?.text,labelStyle:e.label?{verticalAlign:e.label.verticalAlign,wrap:e.label.wrap}:undefined,text:e.text,...(e.fixedWidth!==undefined?{fixedWidth:e.fixedWidth,wrappedText:e.wrappedText}:{}),locked:e.locked,...(e.type==="image"?{fileId:e.fileId,crop:e.crop??null,scale:e.scale,opacity:e.opacity??100,roundness:e.roundness??null}:{}),...(e.type==="arrow"&&e.start&&e.end?{from:e.start.id,to:e.end.id,route:e.elbowed?"elbow":"straight",...(e.manualLane?{fixedLane:e.manualLane}:e.manualRoute?{fixedRoute:e.manualRoute}:{})}:{})}))}};
+        }catch(error){options[mode]={summary:{ready:false,error:error.message}};}
+      }
+      if(!options.replace.summary.ready&&!options.merge.summary.ready){stagedDocument=null;return res.status(400).json({error:options.replace.summary.error});}
+      const token=randomUUID();
+      stagedDocument={token,connectionId:body.connectionId,generation,sessionId:body.sessionId,revision:body.revision,options};
+      return res.json({token,revision:drawingRevision,replace:options.replace.summary,merge:options.merge.summary,
+        note:"Replace discards the current scene including locked elements, with undo. Merge preserves existing elements and remaps conflicts. Listed shape overlap/gap exceptions inside the selected document are explicitly confirmed; cross-scene overlap remains disallowed. Admitted automatic straight/orthogonal routes are recomputed and may change. Compatible typed fixed interior elbow routes preserve displayed ordered absolute lane coordinates and remapped endpoints; other fixed segments or unsupported path structures are rejected. Standalone text source dimensions require an actual native renderer match; app view settings are not imported."});
+    });
+    app.post("/api/preso/document-discard",(req,res)=>{
+      const parsed=z.strictObject({...documentProof,token:z.uuid()}).safeParse(req.body);
+      if(!parsed.success)return res.status(400).json({error:"Invalid document preview reference."});
+      if(!manualSessionCurrent(parsed.data)||state.mode!=="live")return rejectManual(res);
+      if(stagedDocument?.token===parsed.data.token&&stagedDocument.connectionId===parsed.data.connectionId)stagedDocument=null;
+      return res.json({discarded:true});
+    });
+    app.post("/api/preso/document-status",(req,res)=>{
+      const parsed=z.strictObject({...documentProof,requestId:documentRequest}).safeParse(req.body);
+      if(!parsed.success)return res.status(400).json({error:"Invalid document outcome reference."});
+      const body=parsed.data;
+      if(!manualSessionCurrent(body)||state.mode!=="live")return rejectManual(res);
+      const status=acceptedDocuments.get(body.requestId)?.revision===body.revision?"accepted":drawingRevision>body.revision?"not-accepted":"unconfirmed";
+      return res.json({status,requestId:body.requestId,submittedRevision:body.revision,generation,sessionId:state.session.id,revision:drawingRevision});
+    });
+    app.post("/api/preso/document-confirm",(req,res)=>{
+      const parsed=z.strictObject({...documentProof,requestId:documentRequest,token:z.uuid(),disposition:z.enum(["replace","merge"])}).safeParse(req.body);
+      if(!parsed.success)return res.status(400).json({outcome:"rejected",error:"Invalid document confirmation."});
+      const body=parsed.data;
+      if(!manualSessionCurrent(body)||state.mode!=="live")return res.status(409).json({outcome:"rejected",error:"Presentation changed."});
+      const prior=acceptedDocuments.get(body.requestId);
+      if(prior)return prior.revision===body.revision&&prior.token===body.token&&prior.disposition===body.disposition?
+        res.json({ok:true,duplicate:true,...drawingSnapshot()}):res.status(409).json({outcome:"unconfirmed",error:"Document request ID already used."});
+      if(acceptedDrawing.has(body.requestId)||acceptedView.has(body.requestId)||acceptedDrawing.size+acceptedDocuments.size>=256)return res.status(409).json({outcome:"rejected",error:"Document request limit or ID conflict."});
+      const staged=stagedDocument;
+      if(!staged||staged.token!==body.token||staged.connectionId!==body.connectionId||staged.generation!==generation||staged.sessionId!==body.sessionId||staged.revision!==body.revision||body.revision!==drawingRevision)
+        return res.status(409).json({outcome:"rejected",error:"The document preview is no longer current. Preview again."});
+      const choice=staged.options[body.disposition];
+      if(!choice.summary.ready)return res.status(400).json({outcome:"rejected",error:choice.summary.error});
+      try{
+        const candidate=validateCombinedDrawing(choice.candidate);
+        imageRegistry.checkMany(candidate,choice.imported.assets);
+        remember(undoDrawing,state.elements);redoDrawing.length=0;pendingMeasure?.finish(null);finishAllViews();
+        imageRegistry.addMany(choice.imported.assets);state.elements=candidate;imageRegistry.prune([candidate,...undoDrawing,...redoDrawing]);
+        drawingRevision+=1;acceptedDocuments.set(body.requestId,{revision:body.revision,token:body.token,disposition:body.disposition});stagedDocument=null;
+        documentTextExpectations=choice.imported.textMetrics.size?choice.imported.textMetrics:null;
+        documentCurveLabelExpectations=choice.imported.curveLabelMetrics?.size?choice.imported.curveLabelMetrics:null;
+        broadcast(wss,sceneUpdate());return res.json({ok:true,...drawingSnapshot()});
+      }catch(error){return res.status(400).json({outcome:acceptedDocuments.has(body.requestId)?"unconfirmed":"rejected",error:error.message});}
+    });
+    // Read only: an absent request at an unchanged revision is not proof of
+    // rejection. Once the revision advances, a previously absent request
+    // cannot apply at its original revision.
+    app.post("/api/preso/image-status",(req,res)=>{
+      const parsed=z.strictObject({generation:z.uuid(),connectionId:z.uuid(),sessionId:z.number().int().nonnegative(),revision:z.number().int().nonnegative(),requestId:z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)}).safeParse(req.body);
+      if(!parsed.success)return res.status(400).json({error:"Invalid image outcome reference."});
+      if(!manualSessionCurrent(parsed.data)||state.mode!=="live")return rejectManual(res);
+      const {revision,requestId}=parsed.data;
+      const status=acceptedImages.get(requestId)===revision?"accepted":drawingRevision>revision?"not-accepted":"unconfirmed";
+      return res.json({status,requestId,submittedRevision:revision,generation,sessionId:state.session.id,revision:drawingRevision});
+    });
+    app.post("/api/preso/image",(req,res)=>{
+      const parsed=selectedImageSchema.safeParse(req.body);
+      if(!parsed.success)return res.status(400).json({outcome:"rejected",error:"Invalid local image selection."});
+      if(!manualSessionCurrent(parsed.data)||state.mode!=="live")return res.status(409).json({outcome:"rejected",error:"Reload or reconnect the live local browser before continuing."});
+      const {data,id,x,y,width,height,...proof}=parsed.data;
+      try{
+        const asset=admitSelectedPng(data);
+        const result=applyDrawingRequest({...proof,operations:[{type:"add_image",id,assetId:asset.id,x,y,width,height}]},asset);
+        return res.status(result.status).json({...result.body,outcome:result.status===200?"accepted":acceptedImages.has(proof.requestId)?"unconfirmed":"rejected"});
+      }catch(error){return res.status(400).json({outcome:acceptedImages.has(proof.requestId)?"unconfirmed":"rejected",error:error.message});}
+    });
+    app.post("/api/preso/drawing", async (req, res) => {
+      const result = await processDrawingRequest(req.body);
+      res.status(result.status).json(result.body);
+    });
+  }
+  async function processDrawingRequest(input,localEnrollment=null){
+    if(["set_view","fit_view"].includes(input?.operations?.[0]?.type))return applyViewRequest(input,localEnrollment);
+    const parsed=drawingBatchSchema.safeParse(input);
+    if(!parsed.success)return applyDrawingRequest(input);
+    const batch=parsed.data;
+    // Existing synchronous admission owns ordinary and already decided requests.
+    if(!manualSessionCurrent(batch)||state.mode!=="live"||batch.revision!==drawingRevision||acceptedDrawing.has(batch.requestId)||acceptedView.has(batch.requestId)||acceptedDocuments.has(batch.requestId)||acceptedDrawing.size+acceptedDocuments.size>=256)
+      return applyDrawingRequest(input);
+    let ids,layouts,releases;
+    try{ids=requiredTextMetrics(state.elements,batch.operations);layouts=fixedTextLayoutRequests(state.elements,batch.operations);releases=labelReleaseRequests(state.elements,batch.operations);}catch(error){return {status:400,body:{error:error.message}};}
+    if(!ids.length&&!layouts.length&&!releases.length)return applyDrawingRequest(input);
+    if(pendingMeasure)return {status:409,body:{error:"Wait for the current native text measurement."}};
+    if(localEnrollment&&localEnrollment!==enrollment)return {status:409,body:{error:"Local measurement enrollment changed."}};
+    const descriptors=state.elements.filter(e=>ids.includes(e.id));
+    let prospective;
+    try{prospective=prospectiveTextRequests(state.elements,batch.operations);}
+    catch(error){return {status:400,body:{error:error.message}};}
+    const context={generation,sessionId:state.session.id,revision:batch.revision,requestId:batch.requestId,measureId:randomUUID(),expiresAt:Date.now()+1800};
+    const observation=await new Promise(resolve=>{
+      const record={...context,connectionId:batch.connectionId,localEnrollmentId:localEnrollment?.id??null,descriptors,prospective,layouts,releases,finish:value=>{
+        clearTimeout(timer);if(pendingMeasure===record)pendingMeasure=null;resolve(value);
+      }};
+      const timer=setTimeout(()=>record.finish(null),1800);pendingMeasure=record;
+      try{manualClients.get(batch.connectionId).send(JSON.stringify({type:"drawing-text:measure",...context,ids,...(prospective.length?{prospective}:{}),...(layouts.length?{layouts}:{}),...(releases.length?{releases}:{}),...(localEnrollment?{enrollmentId:localEnrollment.id}:{})}));}
+      catch{record.finish(null);}
+    });
+    if(!observation||Date.now()>context.expiresAt||!manualSessionCurrent(batch)||state.mode!=="live"||drawingRevision!==batch.revision||localEnrollment&&localEnrollment!==enrollment)
+      return {status:409,body:{error:"Current native text measurement was not confirmed; no drawing change was made."}};
+    return applyDrawingRequest(input,null,observation.metrics,observation.layouts);
+  }
+  async function applyViewRequest(input,localEnrollment){
+    const parsed=drawingBatchSchema.safeParse(input);
+    if(!parsed.success)return {status:400,body:{error:"Invalid bounded drawing view request."}};
+    const batch=parsed.data;
+    if(!manualSessionCurrent(batch)||state.mode!=="live")return {status:409,body:{error:"The drawing session changed; refresh the scene."}};
+    if(localEnrollment&&(localEnrollment!==enrollment||localEnrollment.proof.connectionId!==batch.connectionId))return {status:409,body:{error:"Local view enrollment changed."}};
+    const operation=batch.operations[0],digest=createHash("sha256").update(JSON.stringify({revision:batch.revision,operations:batch.operations})).digest("hex");
+    if(operation.type!=="set_view"&&operation.type!=="fit_view")return {status:400,body:{error:"Invalid bounded view operation."}};
+    if(acceptedDrawing.has(batch.requestId)||acceptedDocuments.has(batch.requestId))return {status:409,body:{error:"Drawing request ID already used for another batch."}};
+    const previous=acceptedView.get(batch.requestId);
+    if(previous){
+      if(previous.digest!==digest||previous.connectionId!==batch.connectionId||previous.localEnrollmentId!==(localEnrollment?.id??null))return {status:409,body:{error:"View request ID already used."}};
+      const result=await previous.result;
+      return {status:200,body:{...result,duplicate:true}};
+    }
+    if(batch.revision!==drawingRevision)return {status:409,body:{error:"The drawing revision changed; review the current scene."}};
+    if(operation.ids?.some(id=>!state.elements.some(e=>e.id===id))||operation.type==="fit_view"&&!state.elements.length)
+      return {status:400,body:{error:"View targets must be current drawing elements."}};
+    if(acceptedView.size>=256)return {status:409,body:{error:"Start a new presentation before submitting more view requests."}};
+    if(pendingViews.has(batch.connectionId))return {status:409,body:{error:"Wait for the current browser view request."}};
+    const target=manualClients.get(batch.connectionId);
+    const context={generation,sessionId:state.session.id,revision:batch.revision,requestId:batch.requestId,expiresAt:Date.now()+1200};
+    let resolve;
+    const result=new Promise(r=>{resolve=r;});
+    const record={...context,digest,connectionId:batch.connectionId,localEnrollmentId:localEnrollment?.id??null,result,finish:rendered=>{
+      clearTimeout(timer);
+      if(pendingViews.get(batch.connectionId)===record)pendingViews.delete(batch.connectionId);
+      resolve({ok:true,viewOnly:true,revision:batch.revision,rendered,...(!rendered?{warning:"Native browser view was not confirmed; inspect the target browser before retrying."}:{})});
+    }};
+    const timer=setTimeout(()=>record.finish(false),1200);
+    acceptedView.set(batch.requestId,record);pendingViews.set(batch.connectionId,record);
+    try{target.send(JSON.stringify({type:"drawing-view:apply",...context,operation,...(localEnrollment?{enrollmentId:localEnrollment.id}:{})}));}
+    catch{record.finish(false);}
+    return {status:200,body:await result};
+  }
+
+  function applyDrawingRequest(input,selectedImage=null,metrics,layouts) {
+    const parsed = drawingBatchSchema.safeParse(input);
+    if (!parsed.success) return { status:400, body:{ error:"Invalid bounded drawing batch." } };
+    const batch = parsed.data;
+    if (!manualSessionCurrent(batch) || state.mode !== "live") {
+      return {status:409, body:{error:"The drawing session changed; refresh the scene."}};
+    }
+    const digest = createHash("sha256").update(JSON.stringify({ revision: batch.revision, operations: batch.operations })).digest("hex");
+    if(acceptedView.has(batch.requestId)||acceptedDocuments.has(batch.requestId))return {status:409,body:{error:"Drawing request ID already used for another request."}};
+    if (acceptedDrawing.has(batch.requestId)) {
+      return acceptedDrawing.get(batch.requestId) === digest
+        ? {status:200,body:{ok:true,duplicate:true,...drawingSnapshot()}}
+        : {status:409,body:{error:"Drawing request ID already used for another batch."}};
+    }
+    if (batch.revision !== drawingRevision) {
+      return {status:409,body:{error:"The drawing revision changed; review the current scene before resubmitting.",...drawingSnapshot()}};
+    }
+    if (acceptedDrawing.size+acceptedDocuments.size >= 256) return {status:409,body:{error:"Start a new drawing presentation."}};
+    try {
+      let candidate;
+      const action=batch.operations[0].type;
+      if(action==="undo"||action==="redo"){
+        const source=action==="undo"?undoDrawing:redoDrawing, target=action==="undo"?redoDrawing:undoDrawing;
+        if(!source.length)throw new Error("No drawing "+action+" history remains.");
+        // History contains complete previously accepted semantic snapshots;
+        // restoring one is itself a new revision, never a revision rewind.
+        // A lock state can be restored only through this whole-batch action.
+        candidate=structuredClone(source.at(-1));
+        imageRegistry.check(candidate);
+        remember(target,state.elements);
+        source.pop();
+      }else{
+        candidate=applyDotsDrawingBatch(state.elements,batch.operations,metrics,layouts,id=>imageRegistry.dimensions(id,selectedImage));
+        imageRegistry.check(candidate,selectedImage);
+        remember(undoDrawing,state.elements);
+        redoDrawing.length=0;
+      }
+      pendingMeasure?.finish(null);finishAllViews();
+      imageRegistry.add(selectedImage);
+      state.elements = candidate;
+      imageRegistry.prune([candidate,...undoDrawing,...redoDrawing]);
+      drawingRevision += 1;stagedDocument=null;documentTextExpectations=null;documentCurveLabelExpectations=null;
+      acceptedDrawing.set(batch.requestId, digest);
+      if(selectedImage)acceptedImages.set(batch.requestId,batch.revision);
+      // A changed font needs the *prospective* dimensions in the post-edit
+      // native receipt. Never reuse its pre-edit width/height or store either.
+      const receiptMetrics=(metrics||layouts)&&new Map([...(metrics??new Map())].flatMap(([id,m])=>m.prospective?.cloneId?
+        [[id,{width:m.width,height:m.height}],[m.prospective.cloneId,{width:m.prospective.width,height:m.prospective.height}]]:
+        [[id,m.prospective??{width:m.width,height:m.height}]]));
+      if(layouts)for(const [id,m] of layouts)receiptMetrics.set(id,{width:m.width,height:m.height});
+      broadcast(wss, sceneUpdate(receiptMetrics?.size?receiptMetrics:undefined));
+      return {status:200,body:{ok:true,...drawingSnapshot()}};
+    } catch (error) {
+      return {status:400,body:{error:error.message}};
+    }
+  }
+
+  if (localControlEnabled) {
+    app.post("/api/preso/local-control", (req, res) => {
+      const body = req.body;
+      if (!manualSessionCurrent(body) || state.mode !== "live" || !mailbox) return rejectManual(res);
+      if (body.enabled === false) {
+        if (enrollment?.proof.connectionId !== body.connectionId) return rejectManual(res);
+        revokeLocalControl();
+        return res.json({ok:true,enabled:false});
+      }
+      if (body.enabled !== true) return res.status(400).json({error:"Explicit local control choice required."});
+      if (body.revision !== drawingRevision) return rejectManual(res);
+      // An enabled browser must release control; a different tab cannot replace it.
+      if (enrollment && manualSessionCurrent(enrollment.proof) && enrollment.proof.connectionId !== body.connectionId) return rejectManual(res);
+      if (!enrollment || !manualSessionCurrent(enrollment.proof)) enrollment = { id:randomUUID(), proof:{generation,sessionId:state.session.id,connectionId:body.connectionId},lastRendered:null,awaiting:undefined };
+      res.json({ok:true,enabled:true,enrollmentId:enrollment.id,directory:mailbox.directory,revision:drawingRevision});
+    });
+  }
+
+  async function localDrawingCommand(input) {
+    if (!enrollment || !manualSessionCurrent(enrollment.proof) || state.mode !== "live" || input?.enrollmentId !== enrollment.id) {
+      return {ok:false,error:"Local control is not enrolled for this current live browser presentation."};
+    }
+    // Local commands have no browser proof. The server supplies its own
+    // current authorized browser identity; reject caller-supplied extra fields.
+    const known = ["enrollmentId", "revision", "requestId", "operations"];
+    if (Object.keys(input).some(key => !known.includes(key))) return {ok:false,error:"Unexpected local command field."};
+    const {revision,requestId,operations} = input;
+    const activeEnrollment=enrollment;
+    const result = await processDrawingRequest({...enrollment.proof,revision,requestId,operations},activeEnrollment);
+    // Do not expose browser generation, session, proof, or raw scene to the CLI.
+    const targetRevision = result.body.revision??drawingRevision;
+    if (result.status !== 200) return {ok:false,revision:drawingRevision,error:result.body.error};
+    if(result.body.viewOnly)return enrollment===activeEnrollment?result.body:{...result.body,rendered:false,warning:"Local view enrollment ended before confirmation."};
+    const active=enrollment;
+    if(active!==activeEnrollment||drawingRevision!==targetRevision)return {ok:true,revision:targetRevision,rendered:false,warning:"Local drawing enrollment or revision changed before confirmation."};
+    // One mailbox task is processed at a time. Only its enrolled browser
+    // can report the exact visible native revision; a disconnected or
+    // superseding scene yields a bounded, explicit unconfirmed receipt.
+    const rendered=active.lastRendered === targetRevision || await new Promise(resolve=>{
+      const timer=setTimeout(()=>finish(false),1200);
+      const finish=value=>{clearTimeout(timer);active.awaiting=undefined;resolve(value);};
+      active.awaiting={revision:targetRevision,finish};
+    });
+    return {ok:true,revision:targetRevision,rendered,...("duplicate" in result.body && result.body.duplicate ? {duplicate:true} : {}),...(!rendered ? {warning:"Accepted, but native rendering was not confirmed; inspect the current scene."} : {})};
+  }
+
   app.get("/api/config", async (_req, res) => {
     const sanitized = options.settingsStore ? await options.settingsStore.getSanitized() : null;
     res.json({
       transcriptionEngine: transcription.getLabel(),
+      ...(manualInput ? { inputMode: dotsDrawing ? "drawing" : "text" } : {}),
+    ...(localControlEnabled ? { localControlEnabled: true } : {}),
       settings: sanitized,
     });
   });
@@ -69,15 +503,36 @@ export async function startServer(options) {
     res.json(await options.settingsStore.getSanitized());
   });
 
-  app.post("/api/session/reset", (_req, res) => {
+  app.post("/api/session/reset", (req, res) => {
+    if (manualInput && !manualSessionCurrent(req.body)) return rejectManual(res);
+    if (textInput && (textStartPending || state.warmupBusy)) return res.status(409).json({ error: "Wait for the presentation start or warmup to finish." });
     state.reset();
+    if (dotsDrawing) resetDrawingRevision();
+    if (manualInput) broadcast(wss, modeMessage());
     transcription.setSessionContext({ keywords: [] });
-    broadcast(wss, { type: "whiteboard:update", elements: state.elements });
+    broadcast(wss, sceneUpdate());
     broadcastCost(wss, state);
     res.json({ ok: true });
   });
 
   app.post("/api/preso/start", async (req, res) => {
+    if (manualInput && !manualSessionCurrent(req.body)) return rejectManual(res);
+    if (dotsDrawing) {
+      if (state.mode !== "staging") return res.status(409).json({ error: "Return to staging before starting another drawing." });
+      if (!Array.isArray(req.body?.stagingElements) || req.body.stagingElements.length !== 0 || req.body.stagingScreenshot) {
+        return res.status(400).json({ error: "Native drawing mode starts with an empty scene; submit validated drawing batches." });
+      }
+      state.startPreso({ primerMessage: { role: "user", content: "" } });
+      state.agentHistory = [];
+      resetDrawingRevision();
+      broadcast(wss, modeMessage());
+      broadcast(wss, sceneUpdate());
+      broadcastCost(wss, state);
+      return res.json({ ok: true });
+    }
+    if (textInput && (textStartPending || textTurnPending || state.agentBusy || state.warmupBusy)) {
+      return res.status(409).json({ error: "Wait for the active agent turn or warmup before starting another presentation." });
+    }
     const { stagingElements, stagingScreenshot } = req.body ?? {};
     if (!Array.isArray(stagingElements)) {
       return res.status(400).json({ error: "stagingElements (array) is required." });
@@ -86,12 +541,24 @@ export async function startServer(options) {
     // system-prompt prefix stays stable for the whole preso. Edits made to
     // the textarea after Start Preso land on disk but only take effect on the
     // next Start Preso.
+    const admissionSession = state.session;
+    if (textInput) textStartPending = true;
     let settings;
     try {
       settings = options.settingsStore ? await options.settingsStore.load() : null;
       validateAgentInstructions(settings?.agentInstructions);
+      if (textInput && !options.agentProvider) {
+        if (!settings) throw new Error("Configure the whiteboard agent first.");
+        resolveAgentProviderFromSettings({ settings, env: options.env ?? {} });
+      }
     } catch (error) {
       return res.status(400).json({ error: error.message });
+    } finally {
+      if (textInput) textStartPending = false;
+    }
+    // Recheck at the synchronous commit point after asynchronous settings load.
+    if (textInput && (!manualSessionCurrent(req.body) || state.session !== admissionSession || textTurnPending || state.agentBusy || state.warmupBusy)) {
+      return res.status(409).json({ error: "Another presentation start or active turn took precedence." });
     }
     const agentInstructions = typeof settings?.agentInstructions === "string" ? settings.agentInstructions : "";
     const primerMessage = buildStagingPrimerMessage({ stagingElements, stagingScreenshot });
@@ -120,8 +587,8 @@ export async function startServer(options) {
       // exactly the bytes warmup wrote to cache.
       primingMessages: WARMUP_PRIMING_MESSAGES,
     });
-    broadcast(wss, { type: "mode", mode: state.mode });
-    broadcast(wss, { type: "whiteboard:update", elements: state.elements });
+    broadcast(wss, modeMessage());
+    broadcast(wss, sceneUpdate());
     broadcastCost(wss, state);
     res.json({ ok: true });
   });
@@ -131,10 +598,13 @@ export async function startServer(options) {
     res.json({ ok: true });
   });
 
-  app.post("/api/preso/back-to-staging", (_req, res) => {
+  app.post("/api/preso/back-to-staging", (req, res) => {
+    if (manualInput && !manualSessionCurrent(req.body)) return rejectManual(res);
+    if (textInput && (textStartPending || state.warmupBusy)) return res.status(409).json({ error: "Wait for the presentation start or warmup to finish." });
     state.backToStaging();
+    if (dotsDrawing) resetDrawingRevision();
     transcription.setSessionContext({ keywords: [] });
-    broadcast(wss, { type: "mode", mode: state.mode });
+    broadcast(wss, modeMessage());
     res.json({ ok: true });
   });
 
@@ -146,27 +616,32 @@ export async function startServer(options) {
       const sanitized = await options.settingsStore.getSanitized();
       res.json({ settings: sanitized, transcriptionEngine: transcription.getLabel() });
       broadcast(wss, { type: "settings", settings: sanitized });
-      broadcast(wss, { type: "config", transcriptionEngine: transcription.getLabel() });
+      broadcast(wss, configMessage());
     } catch (error) {
       res.status(400).json({ error: error.message });
     }
   });
 
-  httpServer.on("close", () => transcription.close());
+  httpServer.on("close", () => { pendingMeasure?.finish(null);transcription.close(); revokeLocalControl(); mailbox?.close(); });
 
   wss.on("connection", async (client) => {
     let activeAudioSessionId = null;
-    client.send(JSON.stringify({ type: "config", transcriptionEngine: transcription.getLabel() }));
+    const connectionId = manualInput ? randomUUID() : null;
+    if (manualInput) {
+      manualClients.set(connectionId, client);
+      client.once("close", () => { manualClients.delete(connectionId); pendingViews.get(connectionId)?.finish(false); if(pendingMeasure?.connectionId===connectionId)pendingMeasure.finish(null);if (enrollment?.proof.connectionId === connectionId) revokeLocalControl(); });
+    }
+    client.send(JSON.stringify({...configMessage(), ...(manualInput ? {connectionId} : {})}));
     if (options.settingsStore) {
       const sanitized = await options.settingsStore.getSanitized();
       client.send(JSON.stringify({ type: "settings", settings: sanitized }));
     }
     client.send(JSON.stringify({ type: "agent:status", status: state.agentStatus }));
-    client.send(JSON.stringify({ type: "mode", mode: state.mode }));
+    client.send(JSON.stringify(modeMessage()));
     client.send(JSON.stringify({ type: "warmup", ...state.warmupState }));
     client.send(JSON.stringify({ type: "cost", ...state.cost.getSummary() }));
     if (state.mode === "live") {
-      client.send(JSON.stringify({ type: "whiteboard:update", elements: state.elements }));
+      client.send(JSON.stringify(sceneUpdate()));
     }
 
     client.on("message", async (raw) => {
@@ -176,6 +651,57 @@ export async function startServer(options) {
       } catch {
         return;
       }
+
+      if (dotsDrawing) {
+        if(message.type==="drawing-text:measured"||message.type==="drawing-document:text-measured"){
+          const p=pendingMeasure;
+          if((p?.purpose==="document-preview")!==(message.type==="drawing-document:text-measured"))return;
+          if(!p||p.connectionId!==connectionId||p.measureId!==message.measureId||p.requestId!==message.requestId||
+            p.revision!==message.revision||p.revision!==drawingRevision||message.generation!==generation||message.sessionId!==state.session.id||
+            Date.now()>p.expiresAt||state.mode!=="live"||!manualSessionCurrent({connectionId,generation:message.generation,sessionId:message.sessionId})||p.localEnrollmentId&&p.localEnrollmentId!==enrollment?.id)return;
+          const dims=z.strictObject({width:z.number().positive(),height:z.number().positive(),cloneId:z.string().optional()});
+            const validated=z.array(z.strictObject({id:z.string(),width:z.number().positive(),height:z.number().positive(),prospective:dims.optional()})).length(p.descriptors.length).safeParse(message.metrics);
+          if(!validated.success){p.finish(null);return;}
+          const measurements=new Map(validated.data.map(({id,...m})=>[id,m]));
+          const valid=measurements.size===p.descriptors.length&&p.descriptors.every(e=>{
+              const m=measurements.get(e.id),b=textElementMetricsBound(e),target=p.prospective.find(t=>t.id===e.id);
+              if(!m||m.width>b.width||m.height>b.height)return false;
+              if(!target)return m.prospective===undefined;
+              const bound=textElementMetricsBound({...e,...target});
+              return !!m.prospective&&m.prospective.cloneId===target.cloneId&&m.prospective.width<=bound.width&&m.prospective.height<=bound.height&&
+                (!target.cloneId||Math.abs(m.prospective.width-m.width)<=.01&&Math.abs(m.prospective.height-m.height)<=.01);
+            });
+          if(p.purpose==="document-preview"){p.finish(valid&&message.layouts===undefined&&message.releases===undefined?measurements:null);return;}
+          const wrapped=z.array(z.strictObject({id:z.string(),width:z.number().positive(),height:z.number().positive(),wrappedText:z.string().max(192)})).length(p.layouts.length).safeParse(message.layouts??[]);
+          const layouts=wrapped.success?new Map(wrapped.data.map(m=>[m.id,m])):null;
+          const wrapValid=!!layouts&&layouts.size===p.layouts.length&&p.layouts.every(e=>validFixedTextLayout(e,layouts.get(e.id)));
+          const released=z.array(z.strictObject({id:z.string(),containerId:z.string(),labelId:z.string(),x:z.number().min(-10000).max(10000),y:z.number().min(-10000).max(10000),width:z.number().positive(),height:z.number().positive()})).length((p.releases??[]).length).safeParse(message.releases??[]);
+          const releaseMetrics=released.success?new Map(released.data.map(({id,...m})=>[id,m])):null;
+          const releaseValid=!!releaseMetrics&&releaseMetrics.size===(p.releases??[]).length&&(p.releases??[]).every(r=>{
+            const m=releaseMetrics.get(r.id),b=textElementMetricsBound(r.descriptor);
+            return m&&m.containerId===r.containerId&&m.labelId===r.labelId&&m.width<=b.width&&m.height<=b.height;
+          });
+          if(releaseValid)for(const [id,m] of releaseMetrics)measurements.set(id,m);
+          p.finish(valid&&wrapValid&&releaseValid?{metrics:measurements,layouts}:null);return;
+        }
+        if(message.type==="drawing-view:rendered"){
+          const pending=pendingViews.get(connectionId);
+          if(pending&&(!pending.localEnrollmentId||enrollment?.id===pending.localEnrollmentId)&&manualSessionCurrent({connectionId,generation:message.generation,sessionId:message.sessionId})&&state.mode==="live"&&
+            Date.now()<=pending.expiresAt&&message.revision===drawingRevision&&message.revision===pending.revision&&message.requestId===pending.requestId&&typeof message.rendered==="boolean")
+            pending.finish(message.rendered);
+          return;
+        }
+        // A render-only acknowledgment cannot change the scene. Use the
+        // server-owned connection ID, current generation and session.
+        if (localControlEnabled && message.type === "local-control:rendered" && enrollment?.proof.connectionId === connectionId &&
+            manualSessionCurrent(enrollment.proof) && state.mode === "live" && message.generation === generation &&
+            message.sessionId === state.session.id && message.revision === drawingRevision) {
+          enrollment.lastRendered=message.revision;
+          if (enrollment.awaiting?.revision === message.revision) enrollment.awaiting.finish(true);
+        }
+        return;
+      }
+      if (textInput && ["audio:start", "audio", "stop"].includes(message.type)) return;
 
       if (message.type === "audio:start") {
         if (state.mode === "live" && typeof message.sessionId === "string") activeAudioSessionId = message.sessionId;
@@ -220,7 +746,7 @@ export async function startServer(options) {
           await transcription.applyCurrent();
           const sanitized = await options.settingsStore.getSanitized();
           broadcast(wss, { type: "settings", settings: sanitized });
-          broadcast(wss, { type: "config", transcriptionEngine: transcription.getLabel() });
+          broadcast(wss, configMessage());
         } catch (error) {
           client.send(JSON.stringify({ type: "error", message: `Failed to apply settings: ${error.message}` }));
         }
@@ -228,14 +754,29 @@ export async function startServer(options) {
     });
   });
 
+  if (localControlEnabled) mailbox = startLocalMailbox(localDrawingCommand);
   await new Promise((resolve) => httpServer.listen(options.port, options.host, () => resolve(undefined)));
   const address = httpServer.address();
   const port = typeof address === "object" && address ? address.port : options.port;
   return {
     app,
     httpServer,
+    wss,
     state,
     url: `http://${options.host}:${port}`,
+  };
+}
+
+function createTextOnlyInput(dotsDrawing = false) {
+  // Explicitly no factory, provider resolution, audio, or STT session. The
+  // rest of the server uses the same lifecycle interface in both modes.
+  return {
+    getLabel: () => dotsDrawing ? "Native Dots drawing (STT off)" : "Manual transcript (STT off)",
+    sendAudio: (_audio) => {},
+    stop: () => {},
+    close: () => {},
+    setSessionContext: (_ctx) => {},
+    applyCurrent: async () => {},
   };
 }
 

@@ -26,29 +26,47 @@ async function main() {
     return;
   }
 
-  const settingsStore = createSettingsStore({ filePath: SETTINGS_PATH });
-  const settings = await settingsStore.load();
-
-  let agentProvider;
-  try {
-    agentProvider = resolveAgentProviderFromSettings({ settings, env: process.env });
-  } catch (error) {
-    console.error(`Whiteboard agent is not configured: ${error.message}`);
-    console.error("Open the app and configure the agent in the status panel, or set OPENAI_API_KEY / OLLAMA_MODEL in your shell.");
-    console.error(`Settings file: ${SETTINGS_PATH}`);
-    process.exitCode = 1;
+  if (options.dotsDrawing) {
+    const { url } = await startServer({ ...options, env: {} });
+    console.log(`autopreso listening at ${url} (native Dots drawing mode)`);
+    if (options.openBrowser) await open(url);
     return;
   }
 
-  if (settings.transcription.provider === "openai" && !(settings.apiKeys?.openai || process.env.OPENAI_API_KEY)) {
-    console.error("OpenAI transcription is selected but no API key is configured.");
-    console.error("Open the app and add the key in the STT engine row, or set OPENAI_API_KEY in your shell.");
-    process.exitCode = 1;
-    return;
+  // Text mode has a separate, initially unconfigured profile. Do not import
+  // existing credentials or automatically select a user's Codex subscription.
+  const settingsStore = options.textInput
+    ? createSettingsStore({
+        filePath: path.join(path.dirname(SETTINGS_PATH), "settings-text-input.json"),
+        env: {},
+        readCodexAuth: () => null,
+      })
+    : createSettingsStore({ filePath: SETTINGS_PATH });
+  const settings = await settingsStore.load();
+
+  if (!options.textInput) {
+    try {
+      resolveAgentProviderFromSettings({ settings, env: process.env });
+    } catch (error) {
+      console.error(`Whiteboard agent is not configured: ${error.message}`);
+      console.error("Open the app and configure the agent in the status panel, or set OPENAI_API_KEY / OLLAMA_MODEL in your shell.");
+      console.error(`Settings file: ${SETTINGS_PATH}`);
+      process.exitCode = 1;
+      return;
+    }
+
+    if (settings.transcription.provider === "openai" && !(settings.apiKeys?.openai || process.env.OPENAI_API_KEY)) {
+      console.error("OpenAI transcription is selected but no API key is configured.");
+      console.error("Open the app and add the key in the STT engine row, or set OPENAI_API_KEY in your shell.");
+      process.exitCode = 1;
+      return;
+    }
+
   }
 
   const { url } = await startServer({
     ...options,
+    ...(options.textInput ? { env: {} } : {}),
     settingsStore,
     onStatus: (message) => console.log(message),
   });
@@ -68,6 +86,11 @@ Usage:
 
 Options:
   --no-open                Do not open the browser automatically
+  --text-input             Manual transcript turns; disable microphone and STT
+  --dots-drawing           Local explicit drawing batches; no model or STT
+  --dots-portable-indic    New local drawing process: licensed Noto for Hindi/Telugu
+  --dots-portable-indic-v2 New local drawing process: licensed Noto for Hindi/Telugu/Tamil
+  --dots-local-control     Opt-in Windows/Linux same-user local commands (separate browser enrollment)
   -h, --help               Show this help
 
 The server binds to 127.0.0.1 only.

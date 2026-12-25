@@ -1,0 +1,31 @@
+import assert from "node:assert/strict";
+import {test} from "node:test";
+import {applyDotsDrawingBatch as apply} from "../src/dots-drawing.js";
+const box=(id,x,y)=>({type:"add_box",id,label:id,x,y,width:180,height:90});
+const label=(id,text,labelStyle)=>({type:"set_label",id,label:text,...(labelStyle?{labelStyle}:{})});
+const at=(scene,id)=>scene.find(e=>e.id===id);
+test("arrow label text survives native connector route, endpoint geometry, copy and release",()=>{
+ let scene=apply([],[box("a",0,0),box("b",450,170),{type:"connect",id:"edge",from:"a",to:"b"},label("edge","Handoff",{fontSize:22,fontFamily:2,strokeColor:"#223355",opacity:75})]);
+ const original=structuredClone(at(scene,"edge").label);assert.equal(original.id,"__label_edge");assert.equal(original.text,"Handoff");
+ scene=apply(scene,[{type:"route_connector",id:"edge",route:"elbow"},{type:"set_elbow_lane",id:"edge",axis:"vertical",coordinate:300},{type:"move",id:"b",x:520,y:180}]);
+ assert.deepEqual(at(scene,"edge").label,original);assert.equal(at(scene,"edge").manualLane.coordinate,300);
+ scene=apply(scene,[{type:"duplicate",items:[{id:"a",newId:"aa"},{id:"b",newId:"bb"},{id:"edge",newId:"ee"}],dx:0,dy:420}]);
+ assert.deepEqual(at(scene,"ee").label,{...original,id:"__label_ee"});
+ scene=apply(scene,[{type:"release_elbow_lane",id:"edge"},label("edge",null)]);
+ assert.equal(at(scene,"edge").label,undefined);assert.equal(at(scene,"ee").label.text,"Handoff");
+ assert.throws(()=>apply(scene,[label("ee","Bad",{verticalAlign:"top"})]),/alignment/i);
+});
+import {matchesArrowLabelLayout} from "../public/native-drawing-receipt.js";
+test("arrow native label receipt checks actual midpoint, original text, reciprocal geometry and bounded width",()=>{
+ const arrow={type:"arrow",id:"x",x:20,y:40,width:300,height:120,points:[[0,0],[100,0],[100,120],[300,120]],angle:0,roundness:null};
+ const expected={text:"Original wrapped text",wrap:true};
+ const native={fontSize:18,width:120,height:40,text:"Original wrapped\ntext",originalText:"Original wrapped text",textAlign:"center",verticalAlign:"middle",x:60,y:80,angle:0,autoResize:true};
+ assert.equal(matchesArrowLabelLayout(arrow,native,expected),true);
+ assert.equal(matchesArrowLabelLayout(arrow,{...native,x:20},expected),false);
+ assert.equal(matchesArrowLabelLayout(arrow,{...native,originalText:"Other"},expected),false);
+ assert.equal(matchesArrowLabelLayout({...arrow,roundness:{type:2}},native,expected),false);
+ assert.equal(matchesArrowLabelLayout(arrow,{...native,width:999},expected),false);
+ const scene=apply([],[{type:"add_line",kind:"arrow",id:"x",points:[[0,0],[100,0],[100,120],[300,120]]},label("x","Label")]);
+ assert.equal(apply(scene,[{type:"set_style",id:"x",style:{roundness:"round"}}])[0].roundness.type,2);
+ assert.throws(()=>apply(scene,[{type:"move",id:"x",x:9900,y:0}]),/bound/i);
+});

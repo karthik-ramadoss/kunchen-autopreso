@@ -1,0 +1,34 @@
+import assert from "node:assert/strict";
+import {test} from "node:test";
+import {applyDotsDrawingBatch} from "../src/dots-drawing.js";
+import {inspectNativeDrawing} from "../public/native-drawing-receipt.js";
+const by=(s,id)=>s.find(e=>e.id===id);
+const img={type:"add_image",id:"photo",assetId:"a".repeat(64),x:20,y:20,width:100,height:100};
+const frame={type:"add_frame",id:"panel",name:"Panel",x:440,y:20,width:180,height:100,ids:[]};
+const shape={type:"add_shape",id:"shape",kind:"rectangle",x:240,y:20,width:100,height:100};
+const make=()=>applyDotsDrawingBatch([],[img,frame,shape,{type:"connect",id:"imageEdge",from:"photo",to:"shape"},{type:"connect",id:"frameEdge",from:"shape",to:"panel"}]);
+test("ordinary straight connectors to image and frame derive canonical endpoint geometry and update on transforms",()=>{
+ const s=make(),edge=by(s,"imageEdge");
+ assert.deepEqual([edge.x,edge.y,edge.points],[128,70,[[0,0],[104,0]]]);
+ const moved=applyDotsDrawingBatch(s,[{type:"move",id:"photo",x:0,y:20},{type:"move",id:"panel",x:480,y:20}]);
+ assert.equal(by(moved,"imageEdge").x,108);assert.ok(Math.abs(by(moved,"imageEdge").points[1][0]-124)<1e-8);
+ assert.deepEqual([by(moved,"frameEdge").start.id,by(moved,"frameEdge").end.id],["shape","panel"]);assert.ok(Math.abs(by(moved,"frameEdge").points[1][0]-124)<1e-8);
+ assert.equal(by(applyDotsDrawingBatch(s,[{type:"route_connector",id:"imageEdge",route:"elbow"}]),"imageEdge").elbowed,true);
+ assert.throws(()=>applyDotsDrawingBatch(s,[{type:"set_label",id:"photo",label:"Not a shape"}]),/shape/i);
+ assert.throws(()=>applyDotsDrawingBatch(s,[{type:"delete",ids:["photo"]}]),/connector/i);
+ const deleted=applyDotsDrawingBatch(s,[{type:"delete",ids:["photo"],cascade:true}]);
+ assert.equal(by(deleted,"imageEdge"),undefined);
+ const locked=applyDotsDrawingBatch(s,[{type:"set_lock",ids:["frameEdge"],locked:true}]);
+ assert.throws(()=>applyDotsDrawingBatch(locked,[{type:"move",id:"panel",x:500,y:20}]),/locked/i);
+});
+test("native non-shape reciprocal binding is required for renderer receipt",()=>{
+ const scene=make(),asset={id:"a".repeat(64),mimeType:"image/png",dataURL:"synthetic"};
+ const native=scene.map((e,i)=>({...e,index:"a"+i,frameId:null,locked:false,groupIds:[],boundElements:scene.filter(a=>a.start?.id===e.id||a.end?.id===e.id).map(a=>({id:a.id,type:"arrow"})),...(e.start?{startBinding:{elementId:e.start.id,focus:0,gap:8},endBinding:{elementId:e.end.id,focus:0,gap:8}}:{})}));
+ assert.equal(inspectNativeDrawing(scene,native,1,{[asset.id]:asset},{[asset.id]:asset}).matches,true);
+ const altered=structuredClone(native);by(altered,"photo").boundElements=[];
+ assert.equal(inspectNativeDrawing(scene,altered,1,{[asset.id]:asset},{[asset.id]:asset}).matches,false);
+ const extra=structuredClone(native);by(extra,"panel").boundElements.push({id:"phantom",type:"arrow"});
+ assert.equal(inspectNativeDrawing(scene,extra,1,{[asset.id]:asset},{[asset.id]:asset}).matches,false);
+ const invalid=structuredClone(native);by(invalid,"frameEdge").endBinding.gap=NaN;
+ assert.equal(inspectNativeDrawing(scene,invalid,1,{[asset.id]:asset},{[asset.id]:asset}).matches,false);
+});
